@@ -1,6 +1,6 @@
 # Signal Matrix
 
-A minimalist daily optical logic puzzle game with a Node + SQLite backend, Krillion-style daily performance comparison charts, a `9×9` Mega Circuit mode, and a shareable Custom Level Editor.
+A minimalist daily optical logic puzzle game with a Node + SQLite backend, daily performance comparison charts, a `9×9` Mega Circuit mode, and a shareable Custom Level Editor.
 
 ## Features
 - **Daily Matrix (`6×6`)**: Same deterministic daily puzzle for everyone, gated behind a **Start** lock so timers begin fairly, plus persistent streaks and **How You Compare Today** distribution charts.
