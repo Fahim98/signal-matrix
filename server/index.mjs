@@ -3,17 +3,20 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ValidationError,
   getCommunityComparison,
   getCustomLevel,
   getDailySession,
   getPlayerStats,
   openDatabase,
   recordCustomLevelSolve,
+  requestDailyHint,
   saveCustomLevel,
   saveDailyProgress,
   startDailySession,
   submitDailyWin,
 } from './db.mjs';
+import { getCanonicalDateKey, validateDailyDateKey } from '../src/game/dailyCore.ts';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -100,52 +103,86 @@ function resolvePlayerId(req, url) {
  * Pure request listener wired to the given SQLite database instance.
  * Exported separately so tests can exercise the full HTTP routing layer without opening TCP sockets.
  */
-export function createRequestListener({ db, distDir = path.resolve(process.cwd(), 'dist') }) {
+export function createRequestListener({
+  db,
+  distDir = path.resolve(process.cwd(), 'dist'),
+  now = () => Date.now(),
+}) {
   return async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const pathname = url.pathname;
       const method = req.method || 'GET';
+      const nowMs = now();
 
       if (pathname === '/api/health' && method === 'GET') {
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, {
+          ok: true,
+          canonicalDateKey: getCanonicalDateKey(new Date(nowMs)),
+          serverNow: nowMs,
+        });
       }
 
-      // Daily routes: /api/daily/:dateKey[/start|/progress|/submit|/community]
-      const dailyMatch = pathname.match(/^\/api\/daily\/(\d{4}-\d{2}-\d{2})(?:\/(start|progress|submit|community))?$/);
+      // Daily routes: /api/daily/:dateKey[/start|/progress|/hint|/submit|/community]
+      const dailyMatch = pathname.match(
+        /^\/api\/daily\/([^/]+)(?:\/(start|progress|hint|submit|community))?$/
+      );
       if (dailyMatch) {
         const dateKey = dailyMatch[1];
         const action = dailyMatch[2] || null;
+        const access =
+          action === 'start' || action === 'progress' || action === 'hint' || action === 'submit'
+            ? 'mutate'
+            : 'read';
+        const dateCheck = validateDailyDateKey(dateKey, nowMs, access);
+        if (!dateCheck.ok) {
+          return sendJson(res, 400, { error: dateCheck.error });
+        }
         const playerId = resolvePlayerId(req, url);
-        const parHint = Number(url.searchParams.get('par')) || 5;
 
         if (!action && method === 'GET') {
-          const session = getDailySession(db, playerId, dateKey);
-          const stats = getPlayerStats(db, playerId, dateKey);
-          const community = getCommunityComparison(db, dateKey, playerId, parHint);
-          return sendJson(res, 200, { session, stats, community });
+          const session = getDailySession(db, playerId, dateKey, nowMs);
+          const stats = getPlayerStats(db, playerId, dateKey, nowMs);
+          const community = getCommunityComparison(db, dateKey, playerId, nowMs);
+          return sendJson(res, 200, {
+            session,
+            stats,
+            community,
+            canonicalDateKey: dateCheck.todayKey,
+            serverNow: nowMs,
+          });
         }
 
         if (action === 'community' && method === 'GET') {
-          const community = getCommunityComparison(db, dateKey, playerId, parHint);
+          const community = getCommunityComparison(db, dateKey, playerId, nowMs);
           return sendJson(res, 200, community);
         }
 
         if (action === 'start' && method === 'POST') {
-          const body = await readJsonBody(req);
-          const session = startDailySession(db, playerId, dateKey, body.parNodes);
-          return sendJson(res, 200, { session });
+          await readJsonBody(req);
+          const session = startDailySession(db, playerId, dateKey, nowMs);
+          return sendJson(res, 200, {
+            session,
+            canonicalDateKey: dateCheck.todayKey,
+            serverNow: nowMs,
+          });
         }
 
         if (action === 'progress' && method === 'PUT') {
           const body = await readJsonBody(req);
-          const session = saveDailyProgress(db, playerId, dateKey, body);
+          const session = saveDailyProgress(db, playerId, dateKey, body, nowMs);
           return sendJson(res, 200, { session });
+        }
+
+        if (action === 'hint' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = requestDailyHint(db, playerId, dateKey, body, nowMs);
+          return sendJson(res, 200, result);
         }
 
         if (action === 'submit' && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = submitDailyWin(db, playerId, dateKey, body);
+          const result = submitDailyWin(db, playerId, dateKey, body, nowMs);
           return sendJson(res, 200, result);
         }
 
@@ -197,7 +234,8 @@ export function createRequestListener({ db, distDir = path.resolve(process.cwd()
 
       return sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 500;
+      const status =
+        err instanceof HttpError ? err.status : err instanceof ValidationError ? 400 : 500;
       return sendJson(res, status, { error: err instanceof Error ? err.message : 'Server error' });
     }
   };

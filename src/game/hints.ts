@@ -1,5 +1,5 @@
-import { simulateCircuit } from './raytrace';
-import { PlacedNodes, Puzzle, ToolType } from './types';
+import { simulateCircuit } from './raytrace.ts';
+import type { PlacedNodes, Puzzle, ToolType } from './types.ts';
 
 export interface HintSelection {
   key: string;

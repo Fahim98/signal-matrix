@@ -12,6 +12,14 @@ A minimalist daily optical logic puzzle game with a Node + SQLite backend, daily
 - **100-Point Star/Bolt Tiers**: `60` pts for solving + `20` pts On Par + `20` pts Bonus Star (`⚡⚡⚡` for `100` pts).
 - **Hint Cooldown & Penalties**: Hints unlock after **20 seconds** (with a 20-second cooldown between hints), skip mine-tripping steps, deduct **−15 pts per hint**, and cap your maximum bolts (`1` hint → max `⚡⚡`, `2+` hints → max `⚡`).
 
+## Daily Mode Integrity & Policy
+- **Canonical UTC Schedule**: Daily puzzles (`daily-YYYY-MM-DD`), sequential `#N` numbers, saved sessions, and community comparisons use UTC (`2026-01-01` onward) so every player gets the exact same board regardless of timezone or DST shifts, and open/backgrounded tabs roll over automatically at UTC midnight.
+- **Authoritative Server Timing & Hints**: Daily solves require an active server session (`/api/daily/:dateKey/start`), measure solve duration authoritatively from session `startedAt` (rejecting submissions arriving in under `3s` and ignoring forged shorter client times), and track Daily hints server-side via `POST /api/daily/:dateKey/hint` with an enforced `20s` cooldown.
+- **Date Bounds (Past vs Future Policy)**: Future dates (and pre-`2026-01-01` dates) are rejected with HTTP `400` on all Daily endpoints (`GET`, `community`, `start`, `progress`, `hint`, `submit`). Active play and submissions are restricted to the current canonical UTC day (past-date submissions are closed to prevent streak backfilling and post-hoc community distortion, while historical `GET` stats/community lookups remain readable).
+
+## Runtime Requirements
+- **Node.js `>= 22.18.0`** (declared in `package.json` `engines.node`; `.nvmrc` targets Node `24` LTS). Node `22.18+` / `24+` is required because the server uses built-in `node:sqlite` (`DatabaseSync`) and unflagged native TypeScript type stripping when importing shared `src/game/*.ts` engine modules directly.
+
 ## Quick Start
 
 ```bash

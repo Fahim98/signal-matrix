@@ -1,4 +1,5 @@
-import {
+import type { HintSelection } from './hints';
+import type {
   CommunityComparison,
   DailySessionState,
   DailyStats,
@@ -59,24 +60,36 @@ export interface DailyBootstrapResponse {
   session: DailySessionState | null;
   stats: DailyStats;
   community: CommunityComparison;
+  canonicalDateKey?: string;
+  serverNow?: number;
+}
+
+export async function fetchServerHealth(): Promise<{
+  ok: boolean;
+  canonicalDateKey?: string;
+  serverNow?: number;
+} | null> {
+  return requestJson('/api/health');
 }
 
 export async function fetchDailyBootstrap(
   dateKey: string,
-  parNodes: number
+  _parNodes?: number
 ): Promise<DailyBootstrapResponse | null> {
-  return requestJson<DailyBootstrapResponse>(
-    `/api/daily/${encodeURIComponent(dateKey)}?par=${parNodes}`
-  );
+  return requestJson<DailyBootstrapResponse>(`/api/daily/${encodeURIComponent(dateKey)}`);
 }
 
 export async function apiStartDaily(
   dateKey: string,
-  parNodes: number
-): Promise<{ session: DailySessionState | null } | null> {
+  _parNodes?: number
+): Promise<{
+  session: DailySessionState | null;
+  canonicalDateKey?: string;
+  serverNow?: number;
+} | null> {
   return requestJson(`/api/daily/${encodeURIComponent(dateKey)}/start`, {
     method: 'POST',
-    body: JSON.stringify({ parNodes }),
+    body: JSON.stringify({}),
   });
 }
 
@@ -88,6 +101,57 @@ export async function apiSaveDailyProgress(
     method: 'PUT',
     body: JSON.stringify(payload),
   });
+}
+
+export type DailyHintApiResult =
+  | {
+      status: 'ok';
+      data: {
+        session: DailySessionState | null;
+        hint: HintSelection;
+        serverNow?: number;
+      };
+    }
+  | {
+      status: 'rejected';
+      error: string;
+    }
+  | {
+      status: 'offline';
+    };
+
+export async function apiRequestDailyHint(
+  dateKey: string,
+  placed: PlacedNodes
+): Promise<DailyHintApiResult> {
+  try {
+    const res = await fetch(`/api/daily/${encodeURIComponent(dateKey)}/hint`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Player-Id': getPlayerId(),
+      },
+      body: JSON.stringify({ placed }),
+    });
+    if (res.status >= 400 && res.status < 500) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      return {
+        status: 'rejected',
+        error: errBody.error || 'Hint request rejected.',
+      };
+    }
+    if (!res.ok) {
+      return { status: 'offline' };
+    }
+    const data = (await res.json()) as {
+      session: DailySessionState | null;
+      hint: HintSelection;
+      serverNow?: number;
+    };
+    return { status: 'ok', data };
+  } catch {
+    return { status: 'offline' };
+  }
 }
 
 export async function apiSubmitDailyWin(
@@ -104,6 +168,8 @@ export async function apiSubmitDailyWin(
   session: DailySessionState | null;
   stats: DailyStats;
   community: CommunityComparison;
+  canonicalDateKey?: string;
+  serverNow?: number;
 } | null> {
   return requestJson(`/api/daily/${encodeURIComponent(dateKey)}/submit`, {
     method: 'POST',

@@ -150,6 +150,9 @@ export interface DailySessionState {
   dateKey: string;
   started: boolean;
   startedAt: number | null;
+  lastHintAt?: number | null;
+  hintCooldownSec?: number;
+  serverNow?: number;
   placed: PlacedNodes;
   hintsUsed: number;
   completed: boolean;

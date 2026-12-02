@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { calculatePuzzleScore, getDailyPuzzle, getPracticePuzzle } from './daily';
+import {
+  calculatePuzzleScore,
+  computeLiveDailyElapsedSec,
+  computeLiveHintCooldownSec,
+  getCanonicalDateKey,
+  getDailyPuzzle,
+  getDailyPuzzleForDateKey,
+  getMsUntilNextUtcMidnight,
+  getPracticePuzzle,
+  getPreviousDateKey,
+  getPuzzleNumber,
+  isValidDateKey,
+  validateDailyDateKey,
+  validateDailyPlacements,
+} from './daily';
+import { attachDailyRolloverWatcher } from './dailyRollover';
 import { pickSafeNextHint } from './hints';
 import { simulateCircuit } from './raytrace';
 import { decodeCustomLevel, encodeCustomLevel } from './shareCode';
@@ -90,10 +105,8 @@ describe('simulateCircuit', () => {
 
 describe('puzzle generator', () => {
   it('generates 45 consecutive daily puzzles that are solvable, non-trivial, and have no 0-node freebies', () => {
-    const base = new Date(2026, 11, 1);
     for (let i = 0; i < 45; i++) {
-      const d = new Date(base);
-      d.setDate(base.getDate() + i);
+      const d = new Date(Date.UTC(2026, 11, 1 + i));
       const puzzle = getDailyPuzzle(d);
 
       expect(puzzle.id.endsWith('-fallback')).toBe(false);
@@ -264,5 +277,201 @@ describe('star and bolt tier scoring', () => {
       onPar: false,
       hintPenalty: 75,
     });
+  });
+});
+
+describe('canonical UTC daily dates and placement validation', () => {
+  it('validates strict YYYY-MM-DD calendar dates and computes UTC previous days cleanly', () => {
+    expect(isValidDateKey('2026-01-01')).toBe(true);
+    expect(isValidDateKey('2028-02-29')).toBe(true);
+    expect(isValidDateKey('2026-02-29')).toBe(false);
+    expect(isValidDateKey('2026-02-30')).toBe(false);
+    expect(isValidDateKey('2026-04-31')).toBe(false);
+    expect(isValidDateKey('2026-13-01')).toBe(false);
+    expect(isValidDateKey('2026-3-8')).toBe(false);
+
+    expect(getPreviousDateKey('2026-03-01')).toBe('2026-02-28');
+    expect(getPreviousDateKey('2028-03-01')).toBe('2028-02-29');
+    expect(getPreviousDateKey('2026-11-02')).toBe('2026-11-01');
+  });
+
+  it('produces identical canonical date keys and sequential puzzle numbers across DST transitions', () => {
+    const instant = new Date('2026-03-08T07:30:00Z');
+    const sameInstantCopy = new Date(instant.getTime());
+    expect(getCanonicalDateKey(instant)).toBe('2026-03-08');
+    expect(getDailyPuzzle(instant).id).toBe(getDailyPuzzle(sameInstantCopy).id);
+    expect(getDailyPuzzle(instant).grid).toEqual(getDailyPuzzleForDateKey('2026-03-08').grid);
+
+    // Verify strictly +1 progression across US spring-forward, EU spring-forward, US fall-back, and year rollover
+    const spans: Array<[string, string]> = [
+      ['2026-03-07', '2026-03-08'],
+      ['2026-03-08', '2026-03-09'],
+      ['2026-03-28', '2026-03-29'],
+      ['2026-03-29', '2026-03-30'],
+      ['2026-10-31', '2026-11-01'],
+      ['2026-11-01', '2026-11-02'],
+      ['2026-12-31', '2027-01-01'],
+    ];
+    for (const [prevKey, nextKey] of spans) {
+      expect(getPuzzleNumber(nextKey)).toBe(getPuzzleNumber(prevKey) + 1);
+      expect(getPreviousDateKey(nextKey)).toBe(prevKey);
+    }
+  });
+
+  it('rejects out-of-bounds, fixed-cell, over-limit, hazard, and unsolved Daily placements', () => {
+    const puzzle = getDailyPuzzleForDateKey('2026-12-01');
+    expect(validateDailyPlacements(puzzle, puzzle.solutionNodes).ok).toBe(true);
+
+    expect(validateDailyPlacements(puzzle, {}).ok).toBe(false);
+    expect(validateDailyPlacements(puzzle, { '6,0': 'slash' }).ok).toBe(false);
+    expect(validateDailyPlacements(puzzle, { '01,01': 'slash' }).ok).toBe(false);
+    expect(validateDailyPlacements(puzzle, { '3,5': 'slash' }).ok).toBe(false); // emitter cell
+    expect(validateDailyPlacements(puzzle, { '3,4': 'slash' }).ok).toBe(false); // hits hazard (4,4)
+
+    // Find 6 empty cells to exceed maxNodes=5, and 3 empty cells for maxSplitters=2
+    const empties: string[] = [];
+    for (let r = 0; r < puzzle.size; r++) {
+      for (let c = 0; c < puzzle.size; c++) {
+        if (puzzle.grid[r][c].type === 'empty') empties.push(`${r},${c}`);
+      }
+    }
+    const overNodes: PlacedNodes = {};
+    for (let i = 0; i < puzzle.maxNodes + 1; i++) {
+      overNodes[empties[i]] = 'slash';
+    }
+    expect(validateDailyPlacements(puzzle, overNodes).ok).toBe(false);
+
+    const overSplitters: PlacedNodes = {};
+    for (let i = 0; i < puzzle.maxSplitters + 1; i++) {
+      overSplitters[empties[i]] = 'splitter';
+    }
+    expect(validateDailyPlacements(puzzle, overSplitters).ok).toBe(false);
+  });
+
+  it('enforces future/past/pre-epoch date policy and live wall-clock Daily timing calculations', () => {
+    const nowMs = Date.parse('2026-12-02T14:30:00Z');
+    expect(validateDailyDateKey('2026-12-02', nowMs, 'read').ok).toBe(true);
+    expect(validateDailyDateKey('2026-12-02', nowMs, 'mutate').ok).toBe(true);
+
+    // Future dates rejected for both read and mutate
+    expect(validateDailyDateKey('2026-12-03', nowMs, 'read').ok).toBe(false);
+    expect(validateDailyDateKey('2026-12-03', nowMs, 'mutate').ok).toBe(false);
+
+    // Pre-epoch dates rejected for both read and mutate
+    expect(validateDailyDateKey('2025-12-31', nowMs, 'read').ok).toBe(false);
+    expect(validateDailyDateKey('2025-12-31', nowMs, 'mutate').ok).toBe(false);
+
+    // Past dates allowed for read-only stats/community lookups but closed for active play/submissions
+    expect(validateDailyDateKey('2026-12-01', nowMs, 'read').ok).toBe(true);
+    expect(validateDailyDateKey('2026-12-01', nowMs, 'mutate').ok).toBe(false);
+
+    const startedAt = Date.parse('2026-12-02T14:00:00Z');
+    expect(computeLiveDailyElapsedSec(startedAt, startedAt + 12_400)).toBe(12);
+    expect(computeLiveHintCooldownSec(startedAt, null, startedAt + 5_200)).toBe(15);
+    expect(computeLiveHintCooldownSec(startedAt, null, startedAt + 21_000)).toBe(0);
+
+    const hintAt = startedAt + 22_000;
+    expect(computeLiveHintCooldownSec(startedAt, hintAt, hintAt + 8_500)).toBe(12);
+    expect(computeLiveHintCooldownSec(startedAt, hintAt, hintAt + 20_000)).toBe(0);
+
+    const beforeMidnight = Date.parse('2026-12-02T23:59:58.500Z');
+    expect(getMsUntilNextUtcMidnight(beforeMidnight)).toBe(1550);
+  });
+
+  it('refreshes active Daily date across open midnight sessions, background resume, and polling', () => {
+    let activeKey = '2026-12-02';
+    let nowMs = Date.parse('2026-12-02T23:59:50.000Z');
+    const rollovers: string[] = [];
+    let sameDayResumes = 0;
+
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<(e?: unknown) => void>>();
+    const timeouts = new Map<number, () => void>();
+    const intervals = new Map<number, () => void>();
+    let nextTimerId = 1;
+
+    const docMock = {
+      visibilityState: 'visible',
+      addEventListener(type: string, fn: () => void) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const winMock = {
+      addEventListener(type: string, fn: (e?: unknown) => void) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: (e?: unknown) => void) {
+        winListeners.get(type)?.delete(fn);
+      },
+      setTimeout(cb: () => void) {
+        const id = nextTimerId++;
+        timeouts.set(id, cb);
+        return id;
+      },
+      clearTimeout(id: number) {
+        timeouts.delete(id);
+      },
+      setInterval(cb: () => void) {
+        const id = nextTimerId++;
+        intervals.set(id, cb);
+        return id;
+      },
+      clearInterval(id: number) {
+        intervals.delete(id);
+      },
+    };
+
+    const cleanup = attachDailyRolloverWatcher({
+      getActiveDateKey: () => activeKey,
+      getNowMs: () => nowMs,
+      onRollover: (nextKey) => {
+        activeKey = nextKey;
+        rollovers.push(nextKey);
+      },
+      onResumeSameDay: () => {
+        sameDayResumes++;
+      },
+      windowTarget: winMock,
+      documentTarget: docMock,
+    });
+
+    // 1) Same-day resume after backgrounding fires onResumeSameDay without rolling date
+    nowMs = Date.parse('2026-12-02T23:59:55.000Z');
+    docMock.visibilityState = 'hidden';
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+    expect(sameDayResumes).toBe(0);
+
+    docMock.visibilityState = 'visible';
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+    expect(sameDayResumes).toBe(1);
+    expect(rollovers).toEqual([]);
+
+    // 2) Staying open across UTC midnight fires scheduled midnight timeout -> rollover to 2026-12-03
+    nowMs = Date.parse('2026-12-03T00:00:00.100Z');
+    const pendingTimeouts = Array.from(timeouts.values());
+    expect(pendingTimeouts.length).toBeGreaterThan(0);
+    for (const cb of pendingTimeouts) cb();
+    expect(rollovers).toEqual(['2026-12-03']);
+
+    // 3) Backgrounded tab missing timers wakes on focus after another UTC day passes -> 2026-12-04
+    nowMs = Date.parse('2026-12-04T08:15:00.000Z');
+    for (const fn of winListeners.get('focus') ?? []) fn();
+    expect(rollovers).toEqual(['2026-12-03', '2026-12-04']);
+
+    // 4) Safety poll catches midnight crossing when focus didn't fire -> 2026-12-05
+    nowMs = Date.parse('2026-12-05T00:00:05.000Z');
+    for (const cb of intervals.values()) cb();
+    expect(rollovers).toEqual(['2026-12-03', '2026-12-04', '2026-12-05']);
+
+    cleanup();
+    expect(timeouts.size).toBe(0);
+    expect(intervals.size).toBe(0);
+    expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+    expect(winListeners.get('focus')?.size ?? 0).toBe(0);
   });
 });

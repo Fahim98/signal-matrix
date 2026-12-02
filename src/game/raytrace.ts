@@ -1,4 +1,5 @@
-import {
+import { coordKey } from './types.ts';
+import type {
   BeamSegment,
   Coord,
   Direction,
@@ -6,8 +7,7 @@ import {
   Puzzle,
   SimulationResult,
   ToolType,
-  coordKey,
-} from './types';
+} from './types.ts';
 
 /**
  * Grid step vectors for each cardinal direction.

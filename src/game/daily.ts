@@ -1,8 +1,40 @@
-import { generatePuzzle } from './generator';
-import { DailyStats, Difficulty, PlacedNodes, Puzzle, SimulationResult, coordKey } from './types';
+import {
+  calculatePuzzleScore,
+  getCanonicalDateKey,
+  getPreviousDateKey,
+  isValidDateKey,
+} from './dailyCore.ts';
+import { generatePuzzle } from './generator.ts';
+import { coordKey } from './types.ts';
+import type { DailyStats, Difficulty, PlacedNodes, Puzzle, SimulationResult } from './types.ts';
 
-/** Local epoch anchor (Jan 1, 2026) used to compute sequential Daily Matrix numbers (#1, #2, ...). */
-const EPOCH_MS = new Date(2026, 0, 1).getTime();
+export {
+  DAILY_EPOCH_DATE_KEY,
+  DAILY_EPOCH_MS,
+  HINT_COOLDOWN_MS,
+  HINT_COOLDOWN_SEC,
+  MIN_PLAUSIBLE_SOLVE_MS,
+  MS_PER_DAY,
+  calculatePuzzleScore,
+  computeLiveDailyElapsedSec,
+  computeLiveHintCooldownSec,
+  getCanonicalDateKey,
+  getDailyPuzzle,
+  getDailyPuzzleForDateKey,
+  getMsUntilNextUtcMidnight,
+  getPreviousDateKey,
+  getPuzzleNumber,
+  isValidDateKey,
+  validateDailyDateKey,
+  validateDailyPlacements,
+} from './dailyCore.ts';
+export type {
+  DailyDateAccess,
+  DailyDateKeyValidation,
+  DailyPlacementValidation,
+  ScoreBreakdown,
+} from './dailyCore.ts';
+
 const STATS_KEY = 'signal-matrix-stats-v1';
 const DAILY_STATE_KEY = 'signal-matrix-daily-state-v2';
 
@@ -16,32 +48,6 @@ export function clearSavedProgress(): void {
   } catch {
     // Ignore storage errors
   }
-}
-
-/** Formats a Date as `YYYY-MM-DD` in the player's local timezone. */
-export function getLocalDateKey(date: Date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-/** Converts a `YYYY-MM-DD` key into a 1-based puzzle index relative to EPOCH_MS. */
-export function getPuzzleNumber(dateKey: string): number {
-  const [y, m, d] = dateKey.split('-').map(Number);
-  const current = new Date(y, m - 1, d).getTime();
-  return Math.max(1, Math.floor((current - EPOCH_MS) / (1000 * 60 * 60 * 24)) + 1);
-}
-
-/** Returns today's deterministic 6×6 Daily Matrix puzzle. */
-export function getDailyPuzzle(date: Date = new Date()): Puzzle {
-  const dateKey = getLocalDateKey(date);
-  const puzzleNumber = getPuzzleNumber(dateKey);
-  return generatePuzzle(`daily-${dateKey}`, 'daily', {
-    label: `Daily Matrix #${puzzleNumber}`,
-    dateKey,
-    puzzleNumber,
-  });
 }
 
 /** Returns a deterministic Practice Matrix puzzle for the requested difficulty and board index. */
@@ -71,20 +77,23 @@ export function defaultStats(): DailyStats {
   };
 }
 
+/** Expires `currentStreak` to 0 when the player missed yesterday relative to `referenceDateKey`. */
+export function expireDailyStreak(stats: DailyStats, referenceDateKey: string): DailyStats {
+  if (!stats.lastSolvedDate || !isValidDateKey(referenceDateKey)) return stats;
+  const prevKey = getPreviousDateKey(referenceDateKey);
+  if (stats.lastSolvedDate !== referenceDateKey && stats.lastSolvedDate !== prevKey) {
+    return { ...stats, currentStreak: 0 };
+  }
+  return stats;
+}
+
 /** Loads persisted daily stats from localStorage, expiring currentStreak if yesterday was missed. */
-export function loadStats(referenceDateKey: string = getLocalDateKey()): DailyStats {
+export function loadStats(referenceDateKey: string = getCanonicalDateKey()): DailyStats {
   try {
     const raw = localStorage.getItem(STATS_KEY);
     if (!raw) return defaultStats();
     const merged: DailyStats = { ...defaultStats(), ...JSON.parse(raw) };
-    if (merged.lastSolvedDate) {
-      const [y, m, d] = referenceDateKey.split('-').map(Number);
-      const prevKey = getLocalDateKey(new Date(y, m - 1, d - 1));
-      if (merged.lastSolvedDate !== referenceDateKey && merged.lastSolvedDate !== prevKey) {
-        merged.currentStreak = 0;
-      }
-    }
-    return merged;
+    return expireDailyStreak(merged, referenceDateKey);
   } catch {
     return defaultStats();
   }
@@ -106,6 +115,8 @@ export interface SavedDailyBoard {
   hintsUsed: number;
   completed: boolean;
   started?: boolean;
+  startedAt?: number | null;
+  lastHintAt?: number | null;
 }
 
 /** Loads today's in-progress or completed Daily Matrix placements (returns null if stale date). */
@@ -150,10 +161,8 @@ export function recordDailyWin(
 
   let currentStreak = stats.currentStreak;
   if (isFirstWinToday) {
-    if (stats.lastSolvedDate) {
-      const [y, m, d] = dateKey.split('-').map(Number);
-      const prevDay = new Date(y, m - 1, d - 1);
-      const prevKey = getLocalDateKey(prevDay);
+    if (stats.lastSolvedDate && isValidDateKey(dateKey)) {
+      const prevKey = getPreviousDateKey(dateKey);
       currentStreak = stats.lastSolvedDate === prevKey ? stats.currentStreak + 1 : 1;
     } else {
       currentStreak = 1;
@@ -187,51 +196,6 @@ export function recordDailyWin(
 
   saveStats(updated);
   return updated;
-}
-
-export interface ScoreBreakdown {
-  score: number;
-  bolts: 1 | 2 | 3;
-  boltEmoji: string;
-  onPar: boolean;
-  hintPenalty: number;
-}
-
-/**
- * Pure Star/Bolt Tier scoring (100 max):
- * - 60 pts base solve + 20 pts On Par + 20 pts Bonus Star - 15 pts per hint (floor 10).
- * - Bolt cap: 0 hints allows up to 3 bolts (⚡⚡⚡), 1 hint caps at 2 (⚡⚡), 2+ hints cap at 1 (⚡).
- */
-export function calculatePuzzleScore({
-  nodesUsed,
-  parNodes,
-  bonusComplete,
-  hintsUsed,
-}: {
-  nodesUsed: number;
-  parNodes: number;
-  bonusComplete: boolean;
-  hintsUsed: number;
-}): ScoreBreakdown {
-  const onPar = nodesUsed <= parNodes;
-  const safeHints = Math.max(0, Math.floor(hintsUsed));
-  const hintPenalty = safeHints * 15;
-  const rawScore = 60 + (onPar ? 20 : 0) + (bonusComplete ? 20 : 0) - hintPenalty;
-  const score = Math.max(10, Math.min(100, rawScore));
-
-  let rawBolts: 1 | 2 | 3 = 1;
-  if (onPar && bonusComplete) rawBolts = 3;
-  else if (onPar || bonusComplete) rawBolts = 2;
-
-  const maxBoltsByHints: 1 | 2 | 3 = safeHints >= 2 ? 1 : safeHints === 1 ? 2 : 3;
-  const bolts = Math.min(rawBolts, maxBoltsByHints) as 1 | 2 | 3;
-  return {
-    score,
-    bolts,
-    boltEmoji: '⚡'.repeat(bolts),
-    onPar,
-    hintPenalty,
-  };
 }
 
 /** Formats elapsed seconds as `MM:SS`. */

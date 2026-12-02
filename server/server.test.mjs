@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
 import { openDatabase } from './db.mjs';
 import { createRequestListener } from './index.mjs';
+import { getDailyPuzzleForDateKey } from '../src/game/dailyCore.ts';
 
-describe('backend SQLite API', () => {
+describe('backend SQLite API & canonical Daily mode', () => {
   const cleanups = [];
 
   afterEach(() => {
@@ -14,9 +19,14 @@ describe('backend SQLite API', () => {
     }
   });
 
-  function setupApp() {
+  function setupApp({ initialNowMs = Date.parse('2026-12-01T12:00:00Z') } = {}) {
+    let nowMs = initialNowMs;
     const db = openDatabase(':memory:');
-    const listener = createRequestListener({ db, distDir: '__nonexistent__' });
+    const listener = createRequestListener({
+      db,
+      distDir: '__nonexistent__',
+      now: () => nowMs,
+    });
     cleanups.push(() => db.close());
 
     async function call(method, urlPath, { body, playerId } = {}) {
@@ -52,40 +62,46 @@ describe('backend SQLite API', () => {
       });
     }
 
-    return { call };
+    return {
+      call,
+      db,
+      getNowMs: () => nowMs,
+      setNowMs: (ms) => {
+        nowMs = ms;
+      },
+      advanceMs: (deltaMs) => {
+        nowMs += deltaMs;
+      },
+    };
   }
 
-  it('tracks daily start, progress, submission, and community comparison distribution', async () => {
-    const { call } = setupApp();
+  it('tracks daily start, progress, authoritative hint, validated submission, and community distribution', async () => {
+    const { call, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T10:00:00Z') });
     const dateKey = '2026-12-01';
+    const dailyPuzzle = getDailyPuzzleForDateKey(dateKey);
 
     const startRes = await call('POST', `/api/daily/${dateKey}/start`, {
       playerId: 'player-a',
-      body: { parNodes: 4 },
+      body: {},
     });
     assert.equal(startRes.status, 200);
     assert.equal(startRes.json.session.started, true);
 
+    advanceMs(12_000);
     const progRes = await call('PUT', `/api/daily/${dateKey}/progress`, {
       playerId: 'player-a',
-      body: {
-        placed: { '1,1': 'slash' },
-        elapsedSec: 12,
-        hintsUsed: 0,
-        parNodes: 4,
-      },
+      body: { placed: { '1,1': 'slash' } },
     });
     assert.equal(progRes.status, 200);
     assert.deepEqual(progRes.json.session.placed, { '1,1': 'slash' });
+    assert.equal(progRes.json.session.elapsedSec, 12);
 
+    advanceMs(6_000); // 18s total from start
     const submitRes = await call('POST', `/api/daily/${dateKey}/submit`, {
       playerId: 'player-a',
       body: {
-        placed: { '1,1': 'slash', '2,2': 'backslash', '3,3': 'splitter', '4,4': 'slash' },
-        nodesUsed: 4,
-        parNodes: 4,
+        placed: dailyPuzzle.solutionNodes,
         elapsedSec: 18,
-        bonusComplete: true,
         hintsUsed: 0,
       },
     });
@@ -94,6 +110,7 @@ describe('backend SQLite API', () => {
 
     assert.equal(submitJson.stats.won, 1);
     assert.equal(submitJson.stats.optimalCount, 1);
+    assert.equal(submitJson.session.elapsedSec, 18);
     assert.equal(submitJson.community.userResult.score, 100);
     assert.equal(submitJson.community.userResult.bolts, 3);
     assert.ok(submitJson.community.avgScore > 0);
@@ -109,34 +126,420 @@ describe('backend SQLite API', () => {
     const userTierBucket = submitJson.community.tierBuckets.find((b) => b.isUserBucket);
     assert.equal(userTierBucket?.id, 'b3');
 
-    // Second player uses 1 hint (5 pieces > par 4, no bonus -> 60 - 15 = 45 pts, 1 bolt)
+    // Second player starts, waits 21s to unlock hint, uses 1 hint, then solves over par at 75s
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'player-b', body: {} });
+    advanceMs(21_000);
+    const hintRes = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'player-b',
+      body: { placed: {} },
+    });
+    assert.equal(hintRes.status, 200);
+    assert.equal(hintRes.json.session.hintsUsed, 1);
+
+    advanceMs(54_000); // 75s total
     const submit2Res = await call('POST', `/api/daily/${dateKey}/submit`, {
       playerId: 'player-b',
       body: {
-        placed: {
-          '1,1': 'slash',
-          '1,2': 'slash',
-          '1,3': 'slash',
-          '1,4': 'slash',
-          '2,1': 'backslash',
-        },
-        nodesUsed: 5,
-        parNodes: 4,
-        elapsedSec: 75,
-        bonusComplete: false,
-        hintsUsed: 1,
+        placed: { ...dailyPuzzle.solutionNodes, '2,1': 'slash' },
       },
     });
     assert.equal(submit2Res.status, 200);
-    assert.equal(submit2Res.json.community.userResult.score, 45);
-    assert.equal(submit2Res.json.community.userResult.bolts, 1);
+    assert.equal(submit2Res.json.community.userResult.nodesUsed, 5);
+    assert.equal(submit2Res.json.community.userResult.elapsedSec, 75);
+    assert.equal(submit2Res.json.community.userResult.hintsUsed, 1);
+    assert.equal(submit2Res.json.community.userResult.score, 65);
+    assert.equal(submit2Res.json.community.userResult.bolts, 2);
     assert.equal(submit2Res.json.community.totalPlayers, submitJson.community.totalPlayers + 1);
+  });
+
+  it('prevents fabricated solve times, rejects implausibly fast submissions, and keeps refresh timer consistent', async () => {
+    const startMs = Date.parse('2026-12-01T12:00:00Z');
+    const { call, db, advanceMs } = setupApp({ initialNowMs: startMs });
+    const dateKey = '2026-12-01';
+    const puzzle = getDailyPuzzleForDateKey(dateKey);
+
+    // 1) Implausibly fast solve (500ms after start) is rejected even if client claims 45s
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'speed-bot', body: {} });
+    advanceMs(500);
+    const tooFast = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'speed-bot',
+      body: {
+        placed: puzzle.solutionNodes,
+        elapsedSec: 45,
+        hintsUsed: 0,
+      },
+    });
+    assert.equal(tooFast.status, 400);
+    assert.match(tooFast.json.error, /too quickly/i);
+
+    const realSubsAfterFast = db
+      .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0')
+      .get(dateKey).cnt;
+    assert.equal(realSubsAfterFast, 0);
+
+    // 2) Refresh/bootstrap keeps authoritative elapsed clock synced to startedAt (even after idle pause)
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'slow-forger', body: {} });
+    advanceMs(25_000);
+    const refreshRes = await call('GET', `/api/daily/${dateKey}`, { playerId: 'slow-forger' });
+    assert.equal(refreshRes.status, 200);
+    assert.equal(refreshRes.json.session.elapsedSec, 25);
+    assert.equal(refreshRes.json.session.hintCooldownSec, 0);
+
+    // 3) Client fabricating a 2s solve time after 65s real elapsed time gets server's 65s in community
+    advanceMs(40_000); // 65s total for slow-forger
+    const forgedTimeRes = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'slow-forger',
+      body: {
+        placed: puzzle.solutionNodes,
+        elapsedSec: 2,
+        hintsUsed: 0,
+      },
+    });
+    assert.equal(forgedTimeRes.status, 200);
+    assert.equal(forgedTimeRes.json.session.elapsedSec, 65);
+    assert.equal(forgedTimeRes.json.stats.history[dateKey].elapsedSec, 65);
+    assert.equal(forgedTimeRes.json.community.userResult.elapsedSec, 65);
+    const bucket = forgedTimeRes.json.community.timeBuckets.find((b) => b.isUserBucket);
+    assert.equal(bucket?.id, '1_2m');
+  });
+
+  it('rejects future dates across all endpoints and closes past dates to new submissions', async () => {
+    const { call, db } = setupApp({ initialNowMs: Date.parse('2026-12-01T15:00:00Z') });
+    const futurePuzzle = getDailyPuzzleForDateKey('2026-12-02');
+    const pastPuzzle = getDailyPuzzleForDateKey('2026-11-30');
+
+    // Future date rejected on bootstrap, community, start, progress, hint, submit
+    const futureEndpoints = [
+      ['GET', '/api/daily/2026-12-02'],
+      ['GET', '/api/daily/2026-12-02/community'],
+      ['POST', '/api/daily/2026-12-02/start', {}],
+      ['PUT', '/api/daily/2026-12-02/progress', { placed: {} }],
+      ['POST', '/api/daily/2026-12-02/hint', { placed: {} }],
+      ['POST', '/api/daily/2026-12-02/submit', { placed: futurePuzzle.solutionNodes }],
+      ['GET', '/api/daily/2025-12-31'],
+      ['POST', '/api/daily/2025-12-31/submit', { placed: {} }],
+    ];
+    for (const [method, url, body] of futureEndpoints) {
+      const res = await call(method, url, { playerId: 'time-traveler', body });
+      assert.equal(res.status, 400, `Expected 400 for ${method} ${url}`);
+    }
+
+    // Closed past date rejects play mutations (`start`, `progress`, `hint`, `submit`)
+    const pastMutations = [
+      ['POST', '/api/daily/2026-11-30/start', {}],
+      ['PUT', '/api/daily/2026-11-30/progress', { placed: {} }],
+      ['POST', '/api/daily/2026-11-30/hint', { placed: {} }],
+      ['POST', '/api/daily/2026-11-30/submit', { placed: pastPuzzle.solutionNodes }],
+    ];
+    for (const [method, url, body] of pastMutations) {
+      const res = await call(method, url, { playerId: 'backfiller', body });
+      assert.equal(res.status, 400, `Expected 400 for ${method} ${url}`);
+    }
+
+    // Read-only past historical stats & community remain viewable (`200`)
+    const pastRead = await call('GET', '/api/daily/2026-11-30', { playerId: 'backfiller' });
+    assert.equal(pastRead.status, 200);
+    assert.equal(pastRead.json.stats.won, 0);
+
+    const pastCommunity = await call('GET', '/api/daily/2026-11-30/community', {
+      playerId: 'backfiller',
+    });
+    assert.equal(pastCommunity.status, 200);
+
+    const futureSeeded = db
+      .prepare("SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = '2026-12-02'")
+      .get().cnt;
+    assert.equal(futureSeeded, 0);
+  });
+
+  it('requires active Daily session and tracks hint usage authoritatively against forged claims', async () => {
+    const { call, db, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const dateKey = '2026-12-01';
+    const puzzle = getDailyPuzzleForDateKey(dateKey);
+
+    // Missing session: submit, hint, and progress all fail before mutating DB
+    const noStartSubmit = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'no-session',
+      body: { placed: puzzle.solutionNodes, elapsedSec: 20, hintsUsed: 0 },
+    });
+    assert.equal(noStartSubmit.status, 400);
+
+    const noStartHint = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'no-session',
+      body: { placed: {} },
+    });
+    assert.equal(noStartHint.status, 400);
+
+    const noStartProg = await call('PUT', `/api/daily/${dateKey}/progress`, {
+      playerId: 'no-session',
+      body: { placed: {} },
+    });
+    assert.equal(noStartProg.status, 400);
+
+    const sessionCheck = db
+      .prepare('SELECT COUNT(*) AS cnt FROM daily_sessions WHERE player_id = ?')
+      .get('no-session').cnt;
+    assert.equal(sessionCheck, 0);
+
+    // Start session, verify hint cooldown (< 20s rejected, >= 20s allowed)
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'hint-cheater', body: {} });
+    advanceMs(5_000);
+    const earlyHint = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'hint-cheater',
+      body: { placed: {} },
+    });
+    assert.equal(earlyHint.status, 400);
+
+    advanceMs(17_000); // 22s total -> hint 1 unlocked
+    const hint1 = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'hint-cheater',
+      body: { placed: {} },
+    });
+    assert.equal(hint1.status, 200);
+    assert.equal(hint1.json.session.hintsUsed, 1);
+
+    // Cooldown restarts for another 20s after using hint 1
+    advanceMs(8_000); // 8s after hint 1
+    const earlyHint2 = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'hint-cheater',
+      body: { placed: hint1.json.hint.nextPlaced },
+    });
+    assert.equal(earlyHint2.status, 400);
+
+    // Refresh 8s after hint 1 reports 12s remaining cooldown
+    const midSession = await call('GET', `/api/daily/${dateKey}`, { playerId: 'hint-cheater' });
+    assert.equal(midSession.json.session.hintCooldownSec, 12);
+    assert.equal(midSession.json.session.hintsUsed, 1);
+
+    // Attempting to overwrite hintsUsed via PUT /progress cannot lower server count
+    await call('PUT', `/api/daily/${dateKey}/progress`, {
+      playerId: 'hint-cheater',
+      body: { placed: hint1.json.hint.nextPlaced, hintsUsed: 0 },
+    });
+
+    // Submitting forged negative/fractional hint count is rejected
+    const badHintSubmit = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'hint-cheater',
+      body: { placed: puzzle.solutionNodes, hintsUsed: -1 },
+    });
+    assert.equal(badHintSubmit.status, 400);
+
+    // Claiming hintsUsed: 0 after using 1 hint cannot avoid the -15 penalty or 2-bolt cap
+    const zeroClaimSubmit = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'hint-cheater',
+      body: { placed: puzzle.solutionNodes, hintsUsed: 0 },
+    });
+    assert.equal(zeroClaimSubmit.status, 200);
+    assert.equal(zeroClaimSubmit.json.session.hintsUsed, 1);
+    assert.equal(zeroClaimSubmit.json.stats.optimalCount, 0);
+    assert.equal(zeroClaimSubmit.json.stats.history[dateKey].hintsUsed, 1);
+    assert.equal(zeroClaimSubmit.json.stats.history[dateKey].score, 85);
+    assert.equal(zeroClaimSubmit.json.stats.history[dateKey].bolts, 2);
+    assert.equal(zeroClaimSubmit.json.community.userResult.hintsUsed, 1);
+    assert.equal(zeroClaimSubmit.json.community.userResult.score, 85);
+    assert.equal(zeroClaimSubmit.json.community.userResult.bolts, 2);
+  });
+
+  it('rejects forged or invalid Daily submissions without mutating stats or community counts', async () => {
+    const { call, db, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const dateKey = '2026-12-01';
+    const puzzle = getDailyPuzzleForDateKey(dateKey);
+
+    // Invalid calendar date rejected on all daily endpoints
+    const badDateSubmit = await call('POST', '/api/daily/2026-02-30/submit', {
+      playerId: 'cheater',
+      body: { placed: puzzle.solutionNodes, elapsedSec: 10, hintsUsed: 0 },
+    });
+    assert.equal(badDateSubmit.status, 400);
+
+    const badDateGet = await call('GET', '/api/daily/not-a-date', { playerId: 'cheater' });
+    assert.equal(badDateGet.status, 400);
+
+    // Start valid session and advance past min plausible delay so placement checks are isolated
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'forger', body: {} });
+    advanceMs(10_000);
+
+    // Find valid empty coordinates on 2026-12-01 for limit tests
+    const empties = [];
+    for (let r = 0; r < puzzle.size; r++) {
+      for (let c = 0; c < puzzle.size; c++) {
+        if (puzzle.grid[r][c].type === 'empty') empties.push(`${r},${c}`);
+      }
+    }
+    const overNodeLimit = {};
+    for (let i = 0; i < puzzle.maxNodes + 1; i++) {
+      overNodeLimit[empties[i]] = 'slash';
+    }
+    const overSplitterLimit = {};
+    for (let i = 0; i < puzzle.maxSplitters + 1; i++) {
+      overSplitterLimit[empties[i]] = 'splitter';
+    }
+
+    const invalidCases = [
+      { placed: {}, elapsedSec: 15, hintsUsed: 0 }, // 0 nodes
+      { placed: { '1,1': 'slash' }, elapsedSec: 15, hintsUsed: 0 }, // unsolved
+      { placed: { '3,4': 'slash' }, elapsedSec: 15, hintsUsed: 0 }, // hits hazard at (4,4)
+      { placed: { ...puzzle.solutionNodes, '6,0': 'slash' }, elapsedSec: 15, hintsUsed: 0 }, // out of bounds
+      { placed: { ...puzzle.solutionNodes, '3,5': 'slash' }, elapsedSec: 15, hintsUsed: 0 }, // fixed emitter cell
+      { placed: { ...puzzle.solutionNodes, '4,1': 'slash' }, elapsedSec: 15, hintsUsed: 0 }, // fixed wall cell
+      { placed: overNodeLimit, elapsedSec: 15, hintsUsed: 0 }, // exceeds maxNodes
+      { placed: overSplitterLimit, elapsedSec: 15, hintsUsed: 0 }, // exceeds maxSplitters
+      { placed: puzzle.solutionNodes, elapsedSec: -5, hintsUsed: 0 }, // invalid elapsed time
+      { placed: puzzle.solutionNodes, elapsedSec: 15, hintsUsed: -1 }, // invalid negative hints
+    ];
+
+    for (const badBody of invalidCases) {
+      const res = await call('POST', `/api/daily/${dateKey}/submit`, {
+        playerId: 'forger',
+        body: badBody,
+      });
+      assert.equal(res.status, 400, `Expected 400 for body ${JSON.stringify(badBody)}`);
+    }
+
+    const afterRes = await call('GET', `/api/daily/${dateKey}`, { playerId: 'forger' });
+    assert.equal(afterRes.status, 200);
+    assert.equal(afterRes.json.session.completed, false);
+    assert.equal(afterRes.json.stats.won, 0);
+    assert.equal(afterRes.json.stats.played, 0);
+    assert.equal(afterRes.json.community.userResult, null);
+
+    const realSubCount = db
+      .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0')
+      .get(dateKey).cnt;
+    assert.equal(realSubCount, 0);
+  });
+
+  it('derives trusted node count, par, bonus, time, and hints on server regardless of forged client fields', async () => {
+    const { call, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-03T12:00:00Z') });
+    const dateKey = '2026-12-03';
+    const puzzle = getDailyPuzzleForDateKey(dateKey);
+    assert.equal(puzzle.parNodes, 4);
+
+    await call('POST', `/api/daily/${dateKey}/start`, { playerId: 'spoof-tester', body: {} });
+    advanceMs(22_000);
+    const hintRes = await call('POST', `/api/daily/${dateKey}/hint`, {
+      playerId: 'spoof-tester',
+      body: { placed: {} },
+    });
+    assert.equal(hintRes.status, 200);
+    advanceMs(20_000); // 42s total
+
+    // Valid 5-piece win that skips bonus crystal (2,5), while spoofing optimal client fields
+    const nonBonusFiveNodes = {
+      '4,2': 'splitter',
+      '0,2': 'splitter',
+      '4,4': 'slash',
+      '3,4': 'slash',
+      '3,5': 'slash',
+    };
+
+    const submitRes = await call('POST', `/api/daily/${dateKey}/submit?par=99`, {
+      playerId: 'spoof-tester',
+      body: {
+        placed: nonBonusFiveNodes,
+        nodesUsed: 1,
+        parNodes: 99,
+        elapsedSec: 3,
+        bonusComplete: true,
+        hintsUsed: 0,
+      },
+    });
+    assert.equal(submitRes.status, 200);
+
+    const { session, stats, community } = submitRes.json;
+    assert.equal(session.nodesUsed, 5);
+    assert.equal(session.bonusComplete, false);
+    assert.equal(session.elapsedSec, 42);
+    assert.equal(session.hintsUsed, 1);
+
+    assert.equal(stats.optimalCount, 0);
+    assert.equal(stats.history[dateKey].nodesUsed, 5);
+    assert.equal(stats.history[dateKey].parNodes, 4);
+    assert.equal(stats.history[dateKey].bonusComplete, false);
+    assert.equal(stats.history[dateKey].elapsedSec, 42);
+    assert.equal(stats.history[dateKey].hintsUsed, 1);
+    assert.equal(stats.history[dateKey].score, 45);
+    assert.equal(stats.history[dateKey].bolts, 1);
+
+    assert.equal(community.userResult.nodesUsed, 5);
+    assert.equal(community.userResult.parNodes, 4);
+    assert.equal(community.userResult.bonusComplete, false);
+    assert.equal(community.userResult.elapsedSec, 42);
+    assert.equal(community.userResult.score, 45);
+    assert.equal(community.userResult.bolts, 1);
+  });
+
+  it('produces identical Daily boards and sequential puzzle numbers across distinct client timezones and DST shifts', () => {
+    const coreUrl = pathToFileURL(path.resolve(process.cwd(), 'src/game/dailyCore.ts')).href;
+    const probeScript = `
+      import {
+        getCanonicalDateKey,
+        getDailyPuzzle,
+        getPuzzleNumber,
+      } from ${JSON.stringify(coreUrl)};
+
+      const instant = new Date('2026-03-08T07:30:00Z');
+      const puzzle = getDailyPuzzle(instant);
+      const dstChecks = [
+        '2026-03-07',
+        '2026-03-08',
+        '2026-03-09',
+        '2026-10-31',
+        '2026-11-01',
+        '2026-11-02',
+      ].map((k) => [k, getPuzzleNumber(k)]);
+
+      console.log(JSON.stringify({
+        dateKey: getCanonicalDateKey(instant),
+        puzzleId: puzzle.id,
+        puzzleNumber: puzzle.puzzleNumber,
+        label: puzzle.label,
+        parNodes: puzzle.parNodes,
+        grid: puzzle.grid,
+        dstChecks,
+      }));
+    `;
+
+    const zones = [
+      'UTC',
+      'America/Los_Angeles',
+      'America/New_York',
+      'Europe/London',
+      'Asia/Tokyo',
+      'Pacific/Auckland',
+    ];
+
+    const outputs = zones.map((tz) => {
+      const stdout = execFileSync(
+        process.execPath,
+        ['--no-warnings', '--input-type=module', '-e', probeScript],
+        {
+          env: { ...process.env, TZ: tz },
+          encoding: 'utf8',
+        }
+      );
+      return JSON.parse(stdout);
+    });
+
+    const baseline = outputs[0];
+    assert.equal(baseline.dateKey, '2026-03-08');
+    assert.deepEqual(baseline.dstChecks, [
+      ['2026-03-07', 66],
+      ['2026-03-08', 67],
+      ['2026-03-09', 68],
+      ['2026-10-31', 304],
+      ['2026-11-01', 305],
+      ['2026-11-02', 306],
+    ]);
+
+    for (let i = 1; i < outputs.length; i++) {
+      assert.deepEqual(outputs[i], baseline, `Timezone ${zones[i]} diverged from UTC`);
+    }
   });
 
   it('stores, validates, and tracks solves for custom levels with short share IDs', async () => {
     const { call } = setupApp();
 
-    // Reject broken custom payload and malformed JSON with 400
     const badRes = await call('POST', '/api/levels', {
       body: { label: 'Broken', size: 99, grid: [], targets: [{ r: 0, c: 0 }] },
     });
@@ -177,24 +580,40 @@ describe('backend SQLite API', () => {
   });
 
   it('expires currentStreak when a player missed yesterday', async () => {
-    const { call } = setupApp();
-    await call('POST', '/api/daily/2026-11-28/submit', {
+    const { call, advanceMs, setNowMs } = setupApp({
+      initialNowMs: Date.parse('2026-11-28T12:00:00Z'),
+    });
+    const nov28Puzzle = getDailyPuzzleForDateKey('2026-11-28');
+
+    await call('POST', '/api/daily/2026-11-28/start', {
+      playerId: 'missed-player',
+      body: {},
+    });
+    advanceMs(30_000);
+    const submitRes = await call('POST', '/api/daily/2026-11-28/submit', {
       playerId: 'missed-player',
       body: {
-        placed: { '1,1': 'slash' },
-        nodesUsed: 4,
-        parNodes: 4,
+        placed: nov28Puzzle.solutionNodes,
         elapsedSec: 30,
-        bonusComplete: true,
         hintsUsed: 0,
       },
     });
+    assert.equal(submitRes.status, 200);
 
-    const res = await call('GET', '/api/daily/2026-12-01?par=4', {
+    // Advance UTC date past 2026-11-29/30 to 2026-12-01
+    setNowMs(Date.parse('2026-12-01T12:00:00Z'));
+    const res = await call('GET', '/api/daily/2026-12-01', {
       playerId: 'missed-player',
     });
     assert.equal(res.status, 200);
     assert.equal(res.json.stats.currentStreak, 0);
     assert.equal(res.json.stats.maxStreak, 1);
+  });
+
+  it('declares minimum supported Node runtime requirements reliably', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+    assert.equal(pkg.engines?.node, '>=22.18.0');
+    assert.ok(fs.existsSync(path.resolve(process.cwd(), '.nvmrc')));
+    assert.equal(process.features?.typescript !== undefined, true);
   });
 });

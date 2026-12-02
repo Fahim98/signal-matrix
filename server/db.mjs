@@ -2,6 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  HINT_COOLDOWN_MS,
+  MIN_PLAUSIBLE_SOLVE_MS,
+  calculatePuzzleScore,
+  computeLiveDailyElapsedSec,
+  computeLiveHintCooldownSec,
+  getCanonicalDateKey,
+  getDailyPuzzleForDateKey,
+  getPreviousDateKey,
+  parseAndSanitizePlacements,
+  validateDailyDateKey,
+  validateDailyPlacements,
+} from '../src/game/dailyCore.ts';
+import { pickSafeNextHint } from '../src/game/hints.ts';
+
+/** Error thrown when client input violates Daily rules, board bounds, or payload validation. */
+export class ValidationError extends Error {}
 
 /**
  * Time buckets (in seconds) used for the Daily Solve Time Distribution graph.
@@ -49,6 +66,7 @@ export function openDatabase(dbPath = path.resolve(process.cwd(), 'data', 'signa
       player_id TEXT NOT NULL,
       date_key TEXT NOT NULL,
       started_at INTEGER,
+      last_hint_at INTEGER,
       placed_json TEXT NOT NULL DEFAULT '{}',
       hints_used INTEGER NOT NULL DEFAULT 0,
       completed INTEGER NOT NULL DEFAULT 0,
@@ -84,7 +102,28 @@ export function openDatabase(dbPath = path.resolve(process.cwd(), 'data', 'signa
     );
   `);
 
+  // Safe schema migration for existing SQLite databases created prior to `last_hint_at`.
+  const sessionCols = db.prepare('PRAGMA table_info(daily_sessions)').all();
+  if (!sessionCols.some((c) => c.name === 'last_hint_at')) {
+    db.exec('ALTER TABLE daily_sessions ADD COLUMN last_hint_at INTEGER;');
+  }
+
   return db;
+}
+
+/**
+ * Validates Daily date bounds and constructs the canonical puzzle.
+ * Policy:
+ * - Future date keys and pre-epoch dates are rejected across all endpoints (`'read'` & `'mutate'`).
+ * - Past dates are readable (`'read'`) for stats/community history, while play/submissions (`'mutate'`)
+ *   are restricted strictly to the active canonical UTC date to prevent streak backfilling and post-hoc ranking drift.
+ */
+function getCanonicalDailyPuzzle(dateKey, nowMs = Date.now(), access = 'read') {
+  const check = validateDailyDateKey(dateKey, nowMs, access);
+  if (!check.ok) {
+    throw new ValidationError(check.error);
+  }
+  return getDailyPuzzleForDateKey(dateKey);
 }
 
 /**
@@ -92,7 +131,10 @@ export function openDatabase(dbPath = path.resolve(process.cwd(), 'data', 'signa
  * so the daily comparison bell curve is meaningful even on a brand-new server.
  * Tagged with `is_seed = 1` so real user submissions blend seamlessly alongside it.
  */
-export function ensureCommunityBaseline(db, dateKey, parNodes = 5) {
+export function ensureCommunityBaseline(db, dateKey, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'read');
+  const parNodes = puzzle.parNodes;
+
   const existing = db
     .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ?')
     .get(dateKey);
@@ -135,37 +177,24 @@ export function ensureCommunityBaseline(db, dateKey, parNodes = 5) {
   }
 }
 
-function getPreviousDateKey(dateKey) {
-  const [y, m, d] = dateKey.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d - 1));
-  const yy = dt.getUTCFullYear();
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(dt.getUTCDate()).padStart(2, '0');
-  return `${yy}-${mm}-${dd}`;
-}
-
 /**
  * Pure Star/Bolt Tier scoring (100 max):
  * 60 base + 20 On Par + 20 Bonus Star - 15 per hint (min 10).
  * Hints also cap maximum bolts: 1 hint -> max 2 bolts, 2+ hints -> max 1 bolt.
  */
-export function computeScoreAndBolts({ nodesUsed, parNodes, bonusComplete, hintsUsed }) {
-  const onPar = nodesUsed <= parNodes;
-  const safeHints = Math.max(0, Math.floor(hintsUsed || 0));
-  const rawScore = 60 + (onPar ? 20 : 0) + (bonusComplete ? 20 : 0) - safeHints * 15;
-  const score = Math.max(10, Math.min(100, rawScore));
-
-  let rawBolts = 1;
-  if (onPar && bonusComplete) rawBolts = 3;
-  else if (onPar || bonusComplete) rawBolts = 2;
-
-  const maxBoltsByHints = safeHints >= 2 ? 1 : safeHints === 1 ? 2 : 3;
-  const bolts = Math.min(rawBolts, maxBoltsByHints);
+export function computeScoreAndBolts(input) {
+  const { score, bolts } = calculatePuzzleScore(input);
   return { score, bolts };
 }
 
 /** Computes a player's aggregated Daily stats and history from `daily_sessions`. */
-export function getPlayerStats(db, playerId, referenceDateKey = null) {
+export function getPlayerStats(db, playerId, referenceDateKey = null, nowMs = Date.now()) {
+  if (referenceDateKey !== null) {
+    const check = validateDailyDateKey(referenceDateKey, nowMs, 'read');
+    if (!check.ok) {
+      throw new ValidationError(check.error);
+    }
+  }
   const rows = db
     .prepare(
       `SELECT date_key, nodes_used, par_nodes, elapsed_sec, bonus_complete, hints_used
@@ -236,30 +265,59 @@ export function getPlayerStats(db, playerId, referenceDateKey = null) {
   };
 }
 
-/** Fetches a player's session state for `dateKey` if one exists. */
-export function getDailySession(db, playerId, dateKey) {
+function validateInProgressPlaced(puzzle, rawPlaced) {
+  if (rawPlaced === undefined) return {};
+  const result = parseAndSanitizePlacements(puzzle, rawPlaced);
+  if (!result.ok) {
+    throw new ValidationError(result.error);
+  }
+  return result.placed;
+}
+
+/** Fetches a player's session state for `dateKey` with authoritative elapsed & cooldown timings. */
+export function getDailySession(db, playerId, dateKey, nowMs = Date.now()) {
+  const check = validateDailyDateKey(dateKey, nowMs, 'read');
+  if (!check.ok) {
+    throw new ValidationError(check.error);
+  }
   const row = db
     .prepare('SELECT * FROM daily_sessions WHERE player_id = ? AND date_key = ?')
     .get(playerId, dateKey);
 
   if (!row) return null;
 
+  const startedAt = row.started_at ? Number(row.started_at) : null;
+  const lastHintAt = row.last_hint_at ? Number(row.last_hint_at) : null;
+  const completed = Boolean(row.completed);
+  const elapsedSec =
+    !completed && startedAt !== null
+      ? computeLiveDailyElapsedSec(startedAt, nowMs)
+      : Number(row.elapsed_sec ?? 0);
+  const hintCooldownSec =
+    !completed && startedAt !== null
+      ? computeLiveHintCooldownSec(startedAt, lastHintAt, nowMs)
+      : 20;
+
   return {
     dateKey: row.date_key,
-    started: Boolean(row.started_at),
-    startedAt: row.started_at ? Number(row.started_at) : null,
+    started: Boolean(startedAt),
+    startedAt,
+    lastHintAt,
+    hintCooldownSec,
+    serverNow: nowMs,
     placed: JSON.parse(row.placed_json || '{}'),
     hintsUsed: Number(row.hints_used ?? 0),
-    completed: Boolean(row.completed),
-    elapsedSec: Number(row.elapsed_sec ?? 0),
+    completed,
+    elapsedSec,
     nodesUsed: row.nodes_used !== null ? Number(row.nodes_used) : null,
     bonusComplete: Boolean(row.bonus_complete),
   };
 }
 
 /** Starts (or idempotently retrieves) a player's Daily Challenge session timestamp. */
-export function startDailySession(db, playerId, dateKey, parNodes = 5) {
-  const nowMs = Date.now();
+export function startDailySession(db, playerId, dateKey, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
+  const canonicalPar = puzzle.parNodes;
   const nowIso = new Date(nowMs).toISOString();
   const existing = db
     .prepare('SELECT started_at FROM daily_sessions WHERE player_id = ? AND date_key = ?')
@@ -268,117 +326,230 @@ export function startDailySession(db, playerId, dateKey, parNodes = 5) {
   if (!existing) {
     db.prepare(
       `INSERT INTO daily_sessions
-        (player_id, date_key, started_at, placed_json, hints_used, completed, elapsed_sec, par_nodes, updated_at)
-       VALUES (?, ?, ?, '{}', 0, 0, 0, ?, ?)`
-    ).run(playerId, dateKey, nowMs, parNodes, nowIso);
+        (player_id, date_key, started_at, last_hint_at, placed_json, hints_used, completed, elapsed_sec, par_nodes, updated_at)
+       VALUES (?, ?, ?, NULL, '{}', 0, 0, 0, ?, ?)`
+    ).run(playerId, dateKey, nowMs, canonicalPar, nowIso);
   } else if (!existing.started_at) {
     db.prepare(
-      'UPDATE daily_sessions SET started_at = ?, updated_at = ? WHERE player_id = ? AND date_key = ?'
-    ).run(nowMs, nowIso, playerId, dateKey);
+      'UPDATE daily_sessions SET started_at = ?, par_nodes = ?, updated_at = ? WHERE player_id = ? AND date_key = ?'
+    ).run(nowMs, canonicalPar, nowIso, playerId, dateKey);
   }
 
-  return getDailySession(db, playerId, dateKey);
+  return getDailySession(db, playerId, dateKey, nowMs);
 }
 
-/** Persists in-progress placements and elapsed time for an active Daily session. */
-export function saveDailyProgress(db, playerId, dateKey, { placed, elapsedSec, hintsUsed, parNodes }) {
-  const nowIso = new Date().toISOString();
-  const existing = db
-    .prepare('SELECT completed, started_at FROM daily_sessions WHERE player_id = ? AND date_key = ?')
-    .get(playerId, dateKey);
-
-  const safePlaced = JSON.stringify(placed ?? {});
-  const safeElapsed = Math.max(0, Math.floor(Number(elapsedSec) || 0));
-  const safeHints = Math.max(0, Math.floor(Number(hintsUsed) || 0));
-  const safePar = Math.max(1, Math.floor(Number(parNodes) || 4));
-
-  if (!existing) {
-    db.prepare(
-      `INSERT INTO daily_sessions
-        (player_id, date_key, started_at, placed_json, hints_used, completed, elapsed_sec, par_nodes, updated_at)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`
-    ).run(playerId, dateKey, Date.now(), safePlaced, safeHints, safeElapsed, safePar, nowIso);
-  } else if (!existing.completed) {
-    db.prepare(
-      `UPDATE daily_sessions
-       SET placed_json = ?, hints_used = ?, elapsed_sec = ?, par_nodes = ?, updated_at = ?
-       WHERE player_id = ? AND date_key = ?`
-    ).run(safePlaced, safeHints, safeElapsed, safePar, nowIso, playerId, dateKey);
+/** Persists in-progress placements for an active started Daily session without trusting client time or hint counts. */
+export function saveDailyProgress(db, playerId, dateKey, body, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ValidationError('Progress payload must be a JSON object.');
   }
 
-  return getDailySession(db, playerId, dateKey);
+  const existing = db
+    .prepare('SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?')
+    .get(playerId, dateKey);
+
+  if (!existing || !existing.started_at) {
+    throw new ValidationError('Daily session must be started before saving progress.');
+  }
+
+  const safePlaced = JSON.stringify(validateInProgressPlaced(puzzle, body.placed));
+  if (
+    body.elapsedSec !== undefined &&
+    (typeof body.elapsedSec !== 'number' || !Number.isFinite(body.elapsedSec) || body.elapsedSec < 0)
+  ) {
+    throw new ValidationError('Invalid elapsedSec value.');
+  }
+  if (
+    body.hintsUsed !== undefined &&
+    (typeof body.hintsUsed !== 'number' ||
+      !Number.isFinite(body.hintsUsed) ||
+      !Number.isInteger(body.hintsUsed) ||
+      body.hintsUsed < 0)
+  ) {
+    throw new ValidationError('Invalid hintsUsed value.');
+  }
+
+  if (!existing.completed) {
+    const nowIso = new Date(nowMs).toISOString();
+    const authoritativeElapsed = computeLiveDailyElapsedSec(Number(existing.started_at), nowMs);
+    db.prepare(
+      `UPDATE daily_sessions
+       SET placed_json = ?, elapsed_sec = ?, par_nodes = ?, updated_at = ?
+       WHERE player_id = ? AND date_key = ?`
+    ).run(safePlaced, authoritativeElapsed, puzzle.parNodes, nowIso, playerId, dateKey);
+  }
+
+  return getDailySession(db, playerId, dateKey, nowMs);
 }
 
 /**
- * Records a Daily puzzle win in both `daily_sessions` and `daily_submissions`.
- * Keeps the player's first official submission in `daily_submissions` for fair community stats.
+ * Authoritatively reveals the next safe Daily hint after enforcing the 20s server cooldown
+ * and atomically records hint usage in `daily_sessions` so hints cannot be omitted at submit time.
  */
-export function submitDailyWin(
-  db,
-  playerId,
-  dateKey,
-  { placed, nodesUsed, parNodes, elapsedSec, bonusComplete, hintsUsed }
-) {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const sanitizedPlaced = {};
-  if (placed && typeof placed === 'object') {
-    for (const [k, v] of Object.entries(placed)) {
-      if (v === 'slash' || v === 'backslash' || v === 'splitter') {
-        sanitizedPlaced[k] = v;
-      }
-    }
+export function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
+  if (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body))) {
+    throw new ValidationError('Hint payload must be a JSON object.');
   }
-  const placedCount = Object.keys(sanitizedPlaced).length;
-  const safeNodes =
-    placedCount > 0 ? placedCount : Math.max(1, Math.min(30, Math.floor(Number(nodesUsed) || 1)));
-  const safePar = Math.max(1, Math.min(30, Math.floor(Number(parNodes) || 4)));
-  const safeElapsed = Math.max(1, Math.min(86400, Math.floor(Number(elapsedSec) || 1)));
-  const safeBonus = bonusComplete ? 1 : 0;
-  const safeHints = Math.max(0, Math.min(30, Math.floor(Number(hintsUsed) || 0)));
-  const safePlaced = JSON.stringify(sanitizedPlaced);
 
   const existing = db
-    .prepare('SELECT completed FROM daily_sessions WHERE player_id = ? AND date_key = ?')
+    .prepare(
+      'SELECT completed, started_at, last_hint_at, placed_json, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?'
+    )
     .get(playerId, dateKey);
 
-  if (!existing) {
-    db.prepare(
-      `INSERT INTO daily_sessions
-        (player_id, date_key, started_at, placed_json, hints_used, completed, nodes_used, elapsed_sec, bonus_complete, par_nodes, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
-    ).run(
-      playerId,
-      dateKey,
-      nowMs - safeElapsed * 1000,
-      safePlaced,
-      safeHints,
-      safeNodes,
-      safeElapsed,
-      safeBonus,
-      safePar,
-      nowIso
+  if (!existing || !existing.started_at) {
+    throw new ValidationError('Daily session must be started before requesting a hint.');
+  }
+  if (existing.completed) {
+    throw new ValidationError('Daily puzzle is already completed.');
+  }
+
+  const startedAt = Number(existing.started_at);
+  const lastHintAt = existing.last_hint_at ? Number(existing.last_hint_at) : null;
+  const remainingCooldownSec = computeLiveHintCooldownSec(startedAt, lastHintAt, nowMs);
+  if (remainingCooldownSec > 0) {
+    throw new ValidationError(`Wait ${remainingCooldownSec}s before using the next hint.`);
+  }
+
+  const basePlaced =
+    body?.placed !== undefined
+      ? validateInProgressPlaced(puzzle, body.placed)
+      : JSON.parse(existing.placed_json || '{}');
+
+  const selection = pickSafeNextHint(puzzle, basePlaced);
+  if (!selection) {
+    throw new ValidationError('All answer pieces are already placed!');
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const nextHintsUsed = Math.min(30, Number(existing.hints_used ?? 0) + 1);
+  const authoritativeElapsed = computeLiveDailyElapsedSec(startedAt, nowMs);
+
+  db.prepare(
+    `UPDATE daily_sessions
+     SET placed_json = ?, hints_used = ?, last_hint_at = ?, elapsed_sec = ?, par_nodes = ?, updated_at = ?
+     WHERE player_id = ? AND date_key = ?`
+  ).run(
+    JSON.stringify(selection.nextPlaced),
+    nextHintsUsed,
+    nowMs,
+    authoritativeElapsed,
+    puzzle.parNodes,
+    nowIso,
+    playerId,
+    dateKey
+  );
+
+  return {
+    session: getDailySession(db, playerId, dateKey, nowMs),
+    hint: selection,
+    serverNow: nowMs,
+  };
+}
+
+/**
+ * Validates and records a Daily puzzle win in both `daily_sessions` and `daily_submissions`.
+ * Requires an active started session on `dateKey`, enforces minimum plausible solve timing
+ * from `started_at`, derives `elapsedSec`, `nodesUsed`, `parNodes`, `bonusComplete`, and
+ * authoritative `hintsUsed` on the server, and rejects invalid/forged submissions before
+ * modifying stats or community data.
+ */
+export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ValidationError('Submission payload must be a JSON object.');
+  }
+
+  if (
+    body.elapsedSec !== undefined &&
+    (typeof body.elapsedSec !== 'number' || !Number.isFinite(body.elapsedSec) || body.elapsedSec < 0)
+  ) {
+    throw new ValidationError('Invalid elapsedSec value.');
+  }
+
+  const rawHints = body.hintsUsed ?? 0;
+  if (
+    typeof rawHints !== 'number' ||
+    !Number.isFinite(rawHints) ||
+    !Number.isInteger(rawHints) ||
+    rawHints < 0
+  ) {
+    throw new ValidationError('Invalid hintsUsed value.');
+  }
+
+  const existing = db
+    .prepare('SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?')
+    .get(playerId, dateKey);
+
+  if (!existing || !existing.started_at) {
+    throw new ValidationError('Daily session must be started before submitting a solution.');
+  }
+
+  const wallElapsedMs = nowMs - Number(existing.started_at);
+  if (wallElapsedMs < MIN_PLAUSIBLE_SOLVE_MS) {
+    throw new ValidationError(
+      `Solution submitted too quickly after starting session (minimum ${Math.ceil(MIN_PLAUSIBLE_SOLVE_MS / 1000)}s required).`
     );
-  } else if (!existing.completed) {
+  }
+  const authoritativeElapsedSec = Math.max(1, Math.min(86400, Math.floor(wallElapsedMs / 1000)));
+
+  const validation = validateDailyPlacements(puzzle, body.placed);
+  if (!validation.ok) {
+    throw new ValidationError(validation.error);
+  }
+
+  const recordedHints = Number(existing.hints_used ?? 0);
+  const authoritativeHints = Math.max(recordedHints, Math.min(30, rawHints));
+
+  const nowIso = new Date(nowMs).toISOString();
+  const trustedNodes = validation.nodesUsed;
+  const trustedPar = puzzle.parNodes;
+  const trustedBonus = validation.bonusComplete ? 1 : 0;
+  const safePlaced = JSON.stringify(validation.placed);
+
+  if (!existing.completed) {
     db.prepare(
       `UPDATE daily_sessions
        SET placed_json = ?, hints_used = ?, completed = 1, nodes_used = ?, elapsed_sec = ?, bonus_complete = ?, par_nodes = ?, updated_at = ?
        WHERE player_id = ? AND date_key = ?`
-    ).run(safePlaced, safeHints, safeNodes, safeElapsed, safeBonus, safePar, nowIso, playerId, dateKey);
+    ).run(
+      safePlaced,
+      authoritativeHints,
+      trustedNodes,
+      authoritativeElapsedSec,
+      trustedBonus,
+      trustedPar,
+      nowIso,
+      playerId,
+      dateKey
+    );
   }
 
-  ensureCommunityBaseline(db, dateKey, safePar);
+  ensureCommunityBaseline(db, dateKey, nowMs);
 
   db.prepare(
     `INSERT OR IGNORE INTO daily_submissions
       (date_key, player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used, is_seed, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(dateKey, playerId, safeElapsed, safeNodes, safePar, safeBonus, safeHints, nowIso);
+  ).run(
+    dateKey,
+    playerId,
+    authoritativeElapsedSec,
+    trustedNodes,
+    trustedPar,
+    trustedBonus,
+    authoritativeHints,
+    nowIso
+  );
 
   return {
-    session: getDailySession(db, playerId, dateKey),
-    stats: getPlayerStats(db, playerId, dateKey),
-    community: getCommunityComparison(db, dateKey, playerId, safePar),
+    session: getDailySession(db, playerId, dateKey, nowMs),
+    stats: getPlayerStats(db, playerId, dateKey, nowMs),
+    community: getCommunityComparison(db, dateKey, playerId, nowMs),
+    canonicalDateKey: getCanonicalDateKey(new Date(nowMs)),
+    serverNow: nowMs,
   };
 }
 
@@ -386,8 +557,9 @@ export function submitDailyWin(
  * Aggregates all solves for `dateKey` into histogram buckets and percentile rankings
  * so players can compare their solve time and efficiency against everyone else.
  */
-export function getCommunityComparison(db, dateKey, playerId, parNodesHint = 5) {
-  ensureCommunityBaseline(db, dateKey, parNodesHint);
+export function getCommunityComparison(db, dateKey, playerId, nowMs = Date.now()) {
+  const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'read');
+  ensureCommunityBaseline(db, dateKey, nowMs);
 
   const rows = db
     .prepare(
@@ -443,7 +615,7 @@ export function getCommunityComparison(db, dateKey, playerId, parNodesHint = 5) 
   const userRow = scoredRows.find((r) => r.player_id === playerId) || null;
   const userTime = userRow ? userRow.elapsedSec : null;
   const userNodes = userRow ? userRow.nodesUsed : null;
-  const userPar = userRow ? userRow.parNodes : parNodesHint;
+  const userPar = userRow ? userRow.parNodes : puzzle.parNodes;
 
   // Percentile: percentage of players whose solve time was strictly slower than the user's.
   let userPercentile = null;

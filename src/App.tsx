@@ -30,28 +30,36 @@ import { StatsModal } from './components/StatsModal';
 import {
   apiLoadCustomLevel,
   apiRecordCustomSolve,
+  apiRequestDailyHint,
   apiSaveCustomLevel,
   apiSaveDailyProgress,
   apiStartDaily,
   apiSubmitDailyWin,
   fetchDailyBootstrap,
+  fetchServerHealth,
   getPlayerId,
   setPlayerId,
 } from './game/api';
 import {
+  HINT_COOLDOWN_SEC,
   buildShareText,
   calculatePuzzleScore,
   clearSavedProgress,
+  computeLiveDailyElapsedSec,
+  computeLiveHintCooldownSec,
   defaultStats,
+  expireDailyStreak,
   formatDuration,
-  getDailyPuzzle,
-  getLocalDateKey,
+  getCanonicalDateKey,
+  getDailyPuzzleForDateKey,
   getPracticePuzzle,
+  getPuzzleNumber,
   loadDailyBoard,
   loadStats,
   recordDailyWin,
   saveDailyBoard,
 } from './game/daily';
+import { attachDailyRolloverWatcher } from './game/dailyRollover';
 import { pickSafeNextHint } from './game/hints';
 import { simulateCircuit } from './game/raytrace';
 import {
@@ -73,8 +81,6 @@ import {
 
 type Mode = 'daily' | 'practice' | 'mega' | 'custom' | 'editor';
 
-const HINT_COOLDOWN_SEC = 20;
-
 interface ModeBoardSnapshot {
   placed: PlacedNodes;
   undoStack: PlacedNodes[];
@@ -93,8 +99,8 @@ interface ModeBoardSnapshot {
  * - Live raytrace evaluation, sound cues, light/dark theme, and result sharing
  */
 export function App() {
-  const todayKey = useMemo(() => getLocalDateKey(), []);
-  const dailyPuzzle = useMemo(() => getDailyPuzzle(), []);
+  const [todayKey, setTodayKey] = useState<string>(() => getCanonicalDateKey());
+  const dailyPuzzle = useMemo(() => getDailyPuzzleForDateKey(todayKey), [todayKey]);
 
   // Check URL on initial load for a shared `?level=<token>` or `?c=<shortId>` custom puzzle.
   const initialSharedPuzzle = useMemo(() => {
@@ -131,9 +137,13 @@ export function App() {
   );
   const [undoStack, setUndoStack] = useState<PlacedNodes[]>([]);
   const [activeTool, setActiveTool] = useState<ToolType | 'erase'>('slash');
-  const [elapsedSec, setElapsedSec] = useState<number>(() =>
-    hasInitialSharedUrl ? 0 : initialDaily?.elapsedSec ?? 0
-  );
+  const [elapsedSec, setElapsedSec] = useState<number>(() => {
+    if (hasInitialSharedUrl) return 0;
+    if (initialDaily?.started && !initialDaily.completed && initialDaily.startedAt) {
+      return computeLiveDailyElapsedSec(initialDaily.startedAt);
+    }
+    return initialDaily?.elapsedSec ?? 0;
+  });
   const [hintsUsed, setHintsUsed] = useState<number>(() =>
     hasInitialSharedUrl ? 0 : initialDaily?.hintsUsed ?? 0
   );
@@ -147,12 +157,17 @@ export function App() {
     )
   );
 
-  const [stats, setStats] = useState<DailyStats>(() => loadStats());
+  const [stats, setStats] = useState<DailyStats>(() => loadStats(todayKey));
   const [community, setCommunity] = useState<CommunityComparison | null>(null);
   const [playerId, setPlayerIdState] = useState<string>(() => getPlayerId());
-  const [timerRunning, setTimerRunning] = useState<boolean>(false);
+  const [timerRunning, setTimerRunning] = useState<boolean>(
+    () => Boolean(!hasInitialSharedUrl && initialDaily?.started && !initialDaily?.completed)
+  );
   const [hintCooldownSec, setHintCooldownSec] = useState<number>(() => {
     if (hasInitialSharedUrl) return HINT_COOLDOWN_SEC;
+    if (initialDaily?.started && !initialDaily.completed && initialDaily.startedAt) {
+      return computeLiveHintCooldownSec(initialDaily.startedAt, initialDaily.lastHintAt);
+    }
     if ((initialDaily?.hintsUsed ?? 0) === 0 && (initialDaily?.elapsedSec ?? 0) > 0) {
       return Math.max(0, HINT_COOLDOWN_SEC - (initialDaily?.elapsedSec ?? 0));
     }
@@ -161,6 +176,21 @@ export function App() {
 
   const modeRef = useRef<Mode>(mode);
   modeRef.current = mode;
+  const todayKeyRef = useRef<string>(todayKey);
+  todayKeyRef.current = todayKey;
+  const dailyCompletedRef = useRef<boolean>(dailyCompleted);
+  dailyCompletedRef.current = dailyCompleted;
+  const elapsedSecRef = useRef<number>(elapsedSec);
+  elapsedSecRef.current = elapsedSec;
+  const serverClockOffsetRef = useRef<number>(0);
+  const dailyStartedAtRef = useRef<number | null>(
+    hasInitialSharedUrl ? null : (initialDaily?.startedAt ?? null)
+  );
+  const dailyLastHintAtRef = useRef<number | null>(
+    hasInitialSharedUrl ? null : (initialDaily?.lastHintAt ?? null)
+  );
+  const dailyStartPromiseRef = useRef<Promise<unknown> | null>(null);
+  const hintPendingRef = useRef<boolean>(false);
   const backendDailySessionRef = useRef<DailySessionState | null>(null);
   const practiceSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
   const megaSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
@@ -233,12 +263,117 @@ export function App() {
     };
   }, [initialShortCode, showToast]);
 
+  const getAuthoritativeNowMs = useCallback(
+    () => Date.now() + serverClockOffsetRef.current,
+    []
+  );
+
+  const applyDailyRollover = useCallback((nextKey: string) => {
+    if (nextKey === todayKeyRef.current) return;
+    const wasDaily = modeRef.current === 'daily';
+
+    todayKeyRef.current = nextKey;
+    setTodayKey(nextKey);
+    backendDailySessionRef.current = null;
+    dailyStartPromiseRef.current = null;
+    hintPendingRef.current = false;
+    setCommunity(null);
+    setStats((prev) => {
+      const localStats = loadStats(nextKey);
+      return expireDailyStreak(localStats.won > 0 ? localStats : prev, nextKey);
+    });
+
+    const nextLocal = loadDailyBoard(nextKey);
+    const nextStarted = Boolean(
+      nextLocal?.started ||
+        nextLocal?.completed ||
+        Object.keys(nextLocal?.placed ?? {}).length > 0
+    );
+    dailyStartedAtRef.current = nextLocal?.startedAt ?? null;
+    dailyLastHintAtRef.current = nextLocal?.lastHintAt ?? null;
+
+    if (wasDaily) {
+      const nowMs = Date.now() + serverClockOffsetRef.current;
+      const nextCompleted = Boolean(nextLocal?.completed);
+      const nextStartedAt = nextLocal?.startedAt ?? null;
+      const liveElapsed =
+        !nextCompleted && nextStarted && nextStartedAt
+          ? computeLiveDailyElapsedSec(nextStartedAt, nowMs)
+          : nextLocal?.elapsedSec ?? 0;
+      const liveCooldown =
+        !nextCompleted && nextStarted && nextStartedAt
+          ? computeLiveHintCooldownSec(nextStartedAt, nextLocal?.lastHintAt, nowMs)
+          : HINT_COOLDOWN_SEC;
+
+      setPlaced(nextLocal?.placed ?? {});
+      setUndoStack([]);
+      setElapsedSec(liveElapsed);
+      setHintsUsed(nextLocal?.hintsUsed ?? 0);
+      setHintCooldownSec(liveCooldown);
+      setHintedKeys(new Set());
+      setDailyCompleted(nextCompleted);
+      setDailyStarted(nextStarted);
+      setTimerRunning(nextStarted && !nextCompleted);
+      prevSolvedRef.current = nextCompleted;
+      prevHazardRef.current = false;
+      setToast(`Daily Matrix #${getPuzzleNumber(nextKey)} is now available!`);
+    }
+  }, []);
+
+  // Refresh the active Daily board automatically at UTC midnight or when resuming from background.
+  useEffect(() => {
+    return attachDailyRolloverWatcher({
+      getActiveDateKey: () => todayKeyRef.current,
+      getNowMs: getAuthoritativeNowMs,
+      onRollover: applyDailyRollover,
+      onResumeSameDay: () => {
+        if (
+          modeRef.current === 'daily' &&
+          dailyStartedAtRef.current &&
+          !dailyCompletedRef.current
+        ) {
+          const nowMs = getAuthoritativeNowMs();
+          setElapsedSec(computeLiveDailyElapsedSec(dailyStartedAtRef.current, nowMs));
+          setHintCooldownSec(
+            computeLiveHintCooldownSec(
+              dailyStartedAtRef.current,
+              dailyLastHintAtRef.current,
+              nowMs
+            )
+          );
+        }
+      },
+    });
+  }, [applyDailyRollover, getAuthoritativeNowMs]);
+
   // Hydrate daily stats & backend session whenever todayKey or Sync ID (playerId) changes.
   useEffect(() => {
     let cancelled = false;
 
-    void fetchDailyBootstrap(todayKey, dailyPuzzle.parNodes).then((data) => {
-      if (cancelled || !data) return;
+    void fetchDailyBootstrap(todayKey).then(async (data) => {
+      if (cancelled) return;
+
+      if (!data) {
+        // Handle skewed client clock ahead of server UTC day by checking /api/health
+        const health = await fetchServerHealth();
+        if (cancelled || !health?.canonicalDateKey) return;
+        if (typeof health.serverNow === 'number') {
+          serverClockOffsetRef.current = health.serverNow - Date.now();
+        }
+        if (health.canonicalDateKey !== todayKeyRef.current) {
+          applyDailyRollover(health.canonicalDateKey);
+        }
+        return;
+      }
+
+      if (typeof data.serverNow === 'number') {
+        serverClockOffsetRef.current = data.serverNow - Date.now();
+      }
+      if (data.canonicalDateKey && data.canonicalDateKey !== todayKeyRef.current) {
+        applyDailyRollover(data.canonicalDateKey);
+        return;
+      }
+
       setStats(data.stats);
       setCommunity(data.community);
       backendDailySessionRef.current = data.session;
@@ -248,6 +383,9 @@ export function App() {
         const hasStarted = Boolean(
           s.started || s.completed || Object.keys(s.placed ?? {}).length > 0
         );
+        dailyStartedAtRef.current = s.startedAt ?? null;
+        dailyLastHintAtRef.current = s.lastHintAt ?? null;
+
         // Keep localStorage mirrored to backend session so switching back to Daily stays synced.
         saveDailyBoard({
           dateKey: todayKey,
@@ -256,16 +394,22 @@ export function App() {
           hintsUsed: s.hintsUsed ?? 0,
           completed: Boolean(s.completed),
           started: hasStarted,
+          startedAt: s.startedAt,
+          lastHintAt: s.lastHintAt ?? null,
         });
 
         // Only update active board UI if the user is currently viewing Daily mode.
         if (modeRef.current === 'daily') {
+          const liveCooldown =
+            typeof s.hintCooldownSec === 'number'
+              ? s.hintCooldownSec
+              : (s.hintsUsed ?? 0) === 0
+                ? Math.max(0, HINT_COOLDOWN_SEC - (s.elapsedSec ?? 0))
+                : HINT_COOLDOWN_SEC;
           setPlaced(s.placed ?? {});
           setElapsedSec(s.elapsedSec ?? 0);
           setHintsUsed(s.hintsUsed ?? 0);
-          setHintCooldownSec(
-            (s.hintsUsed ?? 0) === 0 ? Math.max(0, HINT_COOLDOWN_SEC - (s.elapsedSec ?? 0)) : HINT_COOLDOWN_SEC
-          );
+          setHintCooldownSec(liveCooldown);
           setDailyCompleted(Boolean(s.completed));
           setDailyStarted(hasStarted);
           setTimerRunning(hasStarted && !s.completed);
@@ -275,6 +419,9 @@ export function App() {
           prevHazardRef.current = false;
         }
       } else {
+        dailyStartedAtRef.current = null;
+        dailyLastHintAtRef.current = null;
+
         // Fresh backend profile for today: ensure Daily state doesn't retain an old Sync ID's board.
         saveDailyBoard({
           dateKey: todayKey,
@@ -283,6 +430,8 @@ export function App() {
           hintsUsed: 0,
           completed: false,
           started: false,
+          startedAt: null,
+          lastHintAt: null,
         });
         if (modeRef.current === 'daily') {
           setPlaced({});
@@ -303,27 +452,40 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [todayKey, dailyPuzzle.parNodes, playerId]);
+  }, [todayKey, playerId, applyDailyRollover]);
 
-  // Increment solve timer once per second only after the player clicks Start Timer.
+  // Increment solve timer: Daily mode uses wall-clock anchor (`startedAt`) so refreshes/tabs stay consistent.
   useEffect(() => {
     if (!timerRunning || mode === 'editor' || sim.solved) return;
+    if (mode === 'daily') {
+      const syncDailyClock = () => {
+        if (!dailyStartedAtRef.current) return;
+        const nowMs = getAuthoritativeNowMs();
+        setElapsedSec(computeLiveDailyElapsedSec(dailyStartedAtRef.current, nowMs));
+        setHintCooldownSec(
+          computeLiveHintCooldownSec(dailyStartedAtRef.current, dailyLastHintAtRef.current, nowMs)
+        );
+      };
+      syncDailyClock();
+      const id = window.setInterval(syncDailyClock, 500);
+      return () => window.clearInterval(id);
+    }
     const id = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerRunning, mode, sim.solved, puzzle.id]);
+  }, [timerRunning, mode, sim.solved, puzzle.id, getAuthoritativeNowMs]);
 
-  // Tick down the 20-second hint cooldown while playing an unlocked, unsolved board.
+  // Tick down the 20-second hint cooldown in non-Daily modes (Daily derives cooldown from wall clock).
   useEffect(() => {
-    if (mode === 'editor' || isDailyLocked || sim.solved || hintCooldownSec <= 0) return;
+    if (mode === 'daily' || mode === 'editor' || sim.solved || hintCooldownSec <= 0) return;
     const id = window.setInterval(() => {
       setHintCooldownSec((prev) => Math.max(0, prev - 1));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [mode, isDailyLocked, sim.solved, hintCooldownSec, puzzle.id]);
+  }, [mode, sim.solved, hintCooldownSec, puzzle.id]);
 
-  // Auto-save today's Daily Matrix board state locally + sync to backend SQLite.
+  // Auto-save today's Daily Matrix board state locally + sync placement edits to backend SQLite.
   useEffect(() => {
     if (mode !== 'daily') return;
     saveDailyBoard({
@@ -333,30 +495,28 @@ export function App() {
       hintsUsed,
       completed: dailyCompleted || sim.solved,
       started: dailyStarted,
+      startedAt: dailyStartedAtRef.current,
+      lastHintAt: dailyLastHintAtRef.current,
     });
+  }, [mode, todayKey, placed, elapsedSec, hintsUsed, dailyCompleted, dailyStarted, sim.solved]);
 
-    if (dailyStarted && !sim.solved && !dailyCompleted) {
-      const id = window.setTimeout(() => {
-        void apiSaveDailyProgress(todayKey, {
+  useEffect(() => {
+    if (mode !== 'daily' || !dailyStarted || sim.solved || dailyCompleted) return;
+    const id = window.setTimeout(() => {
+      void (async () => {
+        if (dailyStartPromiseRef.current) {
+          await dailyStartPromiseRef.current.catch(() => null);
+        }
+        await apiSaveDailyProgress(todayKey, {
           placed,
-          elapsedSec,
+          elapsedSec: elapsedSecRef.current,
           hintsUsed,
           parNodes: dailyPuzzle.parNodes,
         });
-      }, 600);
-      return () => window.clearTimeout(id);
-    }
-  }, [
-    mode,
-    todayKey,
-    placed,
-    elapsedSec,
-    hintsUsed,
-    dailyCompleted,
-    dailyStarted,
-    sim.solved,
-    dailyPuzzle.parNodes,
-  ]);
+      })();
+    }, 500);
+    return () => window.clearTimeout(id);
+  }, [mode, todayKey, placed, dailyStarted, sim.solved, dailyCompleted, hintsUsed, dailyPuzzle.parNodes]);
 
   // Trigger audio cues and persist daily win streaks + community comparison on state transitions.
   useEffect(() => {
@@ -372,9 +532,10 @@ export function App() {
       const isOptimal = nodesUsed <= puzzle.parNodes && sim.bonusComplete;
       sound.playWin(isOptimal);
       if (mode === 'daily') {
+        const submitKey = todayKeyRef.current;
         setDailyCompleted(true);
         setStats((prev) =>
-          recordDailyWin(prev, todayKey, {
+          recordDailyWin(prev, submitKey, {
             nodesUsed,
             parNodes: puzzle.parNodes,
             elapsedSec,
@@ -382,20 +543,28 @@ export function App() {
             hintsUsed,
           })
         );
-        void apiSubmitDailyWin(todayKey, {
-          placed,
-          nodesUsed,
-          parNodes: puzzle.parNodes,
-          elapsedSec: Math.max(1, elapsedSec),
-          bonusComplete: sim.bonusComplete,
-          hintsUsed,
-        }).then((res) => {
-          if (res) {
+        void (async () => {
+          if (dailyStartPromiseRef.current) {
+            await dailyStartPromiseRef.current.catch(() => null);
+          }
+          const res = await apiSubmitDailyWin(submitKey, {
+            placed,
+            nodesUsed,
+            parNodes: puzzle.parNodes,
+            elapsedSec: Math.max(1, elapsedSec),
+            bonusComplete: sim.bonusComplete,
+            hintsUsed,
+          });
+          if (res && todayKeyRef.current === submitKey) {
             setStats(res.stats);
             setCommunity(res.community);
             backendDailySessionRef.current = res.session;
+            if (res.session) {
+              setElapsedSec(res.session.elapsedSec);
+              setHintsUsed(res.session.hintsUsed);
+            }
           }
-        });
+        })();
       } else if (mode === 'custom' && customPuzzle?.shortId) {
         void apiRecordCustomSolve(customPuzzle.shortId);
       }
@@ -536,13 +705,71 @@ export function App() {
 
   /** Reveals one safe solution piece after the 20-second cooldown, skipping mine-tripping steps. */
   const handleHint = useCallback(() => {
-    if (isDailyLocked) return;
+    if (isDailyLocked || hintPendingRef.current) return;
     if (Object.keys(puzzle.solutionNodes).length === 0) {
       showToast('Hints are not saved for this custom puzzle.');
       return;
     }
     if (hintCooldownSec > 0) {
       showToast(`Wait ${hintCooldownSec}s before using the next hint.`);
+      return;
+    }
+
+    if (mode === 'daily') {
+      const targetKey = todayKeyRef.current;
+      hintPendingRef.current = true;
+      void (async () => {
+        try {
+          if (dailyStartPromiseRef.current) {
+            await dailyStartPromiseRef.current.catch(() => null);
+          }
+          const res = await apiRequestDailyHint(targetKey, placed);
+          if (todayKeyRef.current !== targetKey) return;
+
+          if (res.status === 'rejected') {
+            showToast(res.error);
+            return;
+          }
+
+          if (res.status === 'ok') {
+            const { session, hint, serverNow } = res.data;
+            if (typeof serverNow === 'number') {
+              serverClockOffsetRef.current = serverNow - Date.now();
+            }
+            if (session) {
+              backendDailySessionRef.current = session;
+              dailyStartedAtRef.current = session.startedAt;
+              dailyLastHintAtRef.current = session.lastHintAt ?? null;
+              setHintsUsed(session.hintsUsed);
+              setElapsedSec(session.elapsedSec);
+              setHintCooldownSec(session.hintCooldownSec ?? HINT_COOLDOWN_SEC);
+            } else {
+              dailyLastHintAtRef.current = getAuthoritativeNowMs();
+              setHintsUsed((h) => h + 1);
+              setHintCooldownSec(HINT_COOLDOWN_SEC);
+            }
+            commitPlacement(hint.nextPlaced);
+            setHintedKeys((prev) => new Set(prev).add(hint.key));
+            sound.playPlace();
+            return;
+          }
+
+          // Offline / static-host fallback when backend API is unavailable
+          const selection = pickSafeNextHint(puzzle, placed);
+          if (!selection) {
+            showToast('All answer pieces are already placed!');
+            return;
+          }
+          dailyLastHintAtRef.current = getAuthoritativeNowMs();
+          commitPlacement(selection.nextPlaced);
+          setHintsUsed((h) => h + 1);
+          setHintCooldownSec(HINT_COOLDOWN_SEC);
+          setHintedKeys((prev) => new Set(prev).add(selection.key));
+          sound.playPlace();
+        } finally {
+          hintPendingRef.current = false;
+        }
+      })();
       return;
     }
 
@@ -557,15 +784,37 @@ export function App() {
     setHintCooldownSec(HINT_COOLDOWN_SEC);
     setHintedKeys((prev) => new Set(prev).add(selection.key));
     sound.playPlace();
-  }, [puzzle, placed, commitPlacement, showToast, isDailyLocked, hintCooldownSec]);
+  }, [mode, puzzle, placed, commitPlacement, showToast, isDailyLocked, hintCooldownSec, getAuthoritativeNowMs]);
 
-  /** Unlocks today's Daily board and starts its timer (syncing start timestamp to backend). */
+  /** Unlocks today's Daily board and starts its authoritative clock (syncing start timestamp to backend). */
   const handleStartDaily = () => {
+    const latestKey = getCanonicalDateKey(new Date(getAuthoritativeNowMs()));
+    if (latestKey !== todayKeyRef.current) {
+      applyDailyRollover(latestKey);
+      return;
+    }
+
+    const localNow = getAuthoritativeNowMs();
+    dailyStartedAtRef.current = localNow;
+    dailyLastHintAtRef.current = null;
     setDailyStarted(true);
     setTimerRunning(true);
+    setElapsedSec(0);
     setHintCooldownSec(HINT_COOLDOWN_SEC);
     sound.playPlace();
-    void apiStartDaily(todayKey, dailyPuzzle.parNodes);
+
+    const startPromise = apiStartDaily(latestKey).then((res) => {
+      if (!res || todayKeyRef.current !== latestKey) return;
+      if (typeof res.serverNow === 'number') {
+        serverClockOffsetRef.current = res.serverNow - Date.now();
+      }
+      if (res.session) {
+        backendDailySessionRef.current = res.session;
+        dailyStartedAtRef.current = res.session.startedAt ?? localNow;
+        dailyLastHintAtRef.current = res.session.lastHintAt ?? null;
+      }
+    });
+    dailyStartPromiseRef.current = startPromise;
   };
 
   const resetBoardMeta = () => {
@@ -609,11 +858,18 @@ export function App() {
   };
 
   const switchToDaily = () => {
-    if (mode === 'daily') return;
-    saveCurrentModeSnapshot();
+    const latestKey = getCanonicalDateKey(new Date(getAuthoritativeNowMs()));
+    const rolledOver = latestKey !== todayKeyRef.current;
+    if (mode === 'daily' && !rolledOver) return;
+    if (mode !== 'daily') {
+      saveCurrentModeSnapshot();
+    }
+    if (rolledOver) {
+      applyDailyRollover(latestKey);
+    }
 
     const remote = backendDailySessionRef.current;
-    const local = loadDailyBoard(todayKey);
+    const local = loadDailyBoard(latestKey);
     const source = remote ?? local;
     const savedSolved = Boolean(source?.completed);
     const savedStarted = Boolean(
@@ -622,17 +878,30 @@ export function App() {
         Object.keys(source?.placed ?? {}).length > 0
     );
 
+    const sourceStartedAt = source?.startedAt ?? null;
+    const sourceLastHintAt = source?.lastHintAt ?? null;
+    dailyStartedAtRef.current = sourceStartedAt;
+    dailyLastHintAtRef.current = sourceLastHintAt;
+
+    const nowMs = getAuthoritativeNowMs();
+    const liveElapsed =
+      !savedSolved && savedStarted && sourceStartedAt
+        ? computeLiveDailyElapsedSec(sourceStartedAt, nowMs)
+        : source?.elapsedSec ?? 0;
+    const liveCooldown =
+      !savedSolved && savedStarted && sourceStartedAt
+        ? computeLiveHintCooldownSec(sourceStartedAt, sourceLastHintAt, nowMs)
+        : (source?.hintsUsed ?? 0) === 0
+          ? Math.max(0, HINT_COOLDOWN_SEC - (source?.elapsedSec ?? 0))
+          : HINT_COOLDOWN_SEC;
+
     setMode('daily');
     setPlaced(source?.placed ?? {});
-    setElapsedSec(source?.elapsedSec ?? 0);
+    setElapsedSec(liveElapsed);
     setDailyStarted(savedStarted);
     setTimerRunning(savedStarted && !savedSolved);
     setHintsUsed(source?.hintsUsed ?? 0);
-    setHintCooldownSec(
-      (source?.hintsUsed ?? 0) === 0
-        ? Math.max(0, HINT_COOLDOWN_SEC - (source?.elapsedSec ?? 0))
-        : HINT_COOLDOWN_SEC
-    );
+    setHintCooldownSec(liveCooldown);
     setDailyCompleted(savedSolved);
     setUndoStack([]);
     setHintedKeys(new Set());
@@ -747,6 +1016,10 @@ export function App() {
     clearSavedProgress();
     const freshId = `p-${Date.now().toString(36).slice(-5)}-${Math.random().toString(36).slice(2, 6)}`;
     backendDailySessionRef.current = null;
+    dailyStartedAtRef.current = null;
+    dailyLastHintAtRef.current = null;
+    dailyStartPromiseRef.current = null;
+    hintPendingRef.current = false;
     setPlayerIdState(setPlayerId(freshId));
     setStats(defaultStats());
     setDailyCompleted(false);

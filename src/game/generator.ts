@@ -1,5 +1,6 @@
-import { DIR_DELTA, reflectBackslash, reflectSlash, simulateCircuit, splitPerpendicular } from './raytrace';
-import {
+import { DIR_DELTA, reflectBackslash, reflectSlash, simulateCircuit, splitPerpendicular } from './raytrace.ts';
+import { coordKey } from './types.ts';
+import type {
   Coord,
   Difficulty,
   Direction,
@@ -7,8 +8,7 @@ import {
   PlacedNodes,
   Puzzle,
   ToolType,
-  coordKey,
-} from './types';
+} from './types.ts';
 
 /** FNV-1a 32-bit string hash used to turn human-readable date/seed keys into PRNG seeds. */
 function hashString(str: string): number {
