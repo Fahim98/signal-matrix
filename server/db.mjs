@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@libsql/client/web';
 import {
   HINT_COOLDOWN_MS,
   MIN_PLAUSIBLE_SOLVE_MS,
@@ -50,18 +50,83 @@ function createSeededRng(seedStr) {
   };
 }
 
-/**
- * Opens or initializes the SQLite database at `dbPath` (use `':memory:'` in tests).
- */
-export function openDatabase(dbPath = path.resolve(process.cwd(), 'data', 'signal-matrix.db')) {
+/** Wraps Node's built-in synchronous SQLite module behind our unified async DB interface. */
+async function createLocalSqliteAdapter(dbPath) {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
+  const { DatabaseSync } = await import('node:sqlite');
+  const raw = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:') {
+    raw.exec('PRAGMA journal_mode = WAL;');
+  }
 
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
+  return {
+    kind: 'sqlite',
+    async get(sql, ...args) {
+      return raw.prepare(sql).get(...args) ?? null;
+    },
+    async all(sql, ...args) {
+      return raw.prepare(sql).all(...args);
+    },
+    async run(sql, ...args) {
+      const info = raw.prepare(sql).run(...args);
+      return { changes: Number(info.changes ?? 0) };
+    },
+    async batch(statements) {
+      raw.exec('BEGIN IMMEDIATE');
+      try {
+        for (const st of statements) {
+          raw.prepare(st.sql).run(...(st.args ?? []));
+        }
+        raw.exec('COMMIT');
+      } catch (err) {
+        raw.exec('ROLLBACK');
+        throw err;
+      }
+    },
+    async exec(sql) {
+      raw.exec(sql);
+    },
+    close() {
+      raw.close();
+    },
+  };
+}
 
-  db.exec(`
+/** Wraps Turso `@libsql/client/web` (or an injected libSQL-compatible client) behind our unified async DB interface. */
+export function createLibsqlAdapter(client) {
+  return {
+    kind: 'libsql',
+    async get(sql, ...args) {
+      const res = await client.execute({ sql, args });
+      return res.rows[0] ?? null;
+    },
+    async all(sql, ...args) {
+      const res = await client.execute({ sql, args });
+      return res.rows;
+    },
+    async run(sql, ...args) {
+      const res = await client.execute({ sql, args });
+      return { changes: Number(res.rowsAffected ?? 0) };
+    },
+    async batch(statements) {
+      await client.batch(
+        statements.map((st) => ({ sql: st.sql, args: st.args ?? [] })),
+        'write'
+      );
+    },
+    async exec(sql) {
+      await client.executeMultiple(sql);
+    },
+    close() {
+      client.close?.();
+    },
+  };
+}
+
+async function initDatabaseSchema(db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS daily_sessions (
       player_id TEXT NOT NULL,
       date_key TEXT NOT NULL,
@@ -103,12 +168,39 @@ export function openDatabase(dbPath = path.resolve(process.cwd(), 'data', 'signa
   `);
 
   // Safe schema migration for existing SQLite databases created prior to `last_hint_at`.
-  const sessionCols = db.prepare('PRAGMA table_info(daily_sessions)').all();
+  const sessionCols = await db.all('PRAGMA table_info(daily_sessions)');
   if (!sessionCols.some((c) => c.name === 'last_hint_at')) {
-    db.exec('ALTER TABLE daily_sessions ADD COLUMN last_hint_at INTEGER;');
+    await db.exec('ALTER TABLE daily_sessions ADD COLUMN last_hint_at INTEGER;');
+  }
+}
+
+/**
+ * Opens and initializes the database adapter.
+ * Uses Turso (`@libsql/client/web`) when `TURSO_DATABASE_URL` (or `options.url`) is provided,
+ * otherwise falls back to local `node:sqlite` (`':memory:'` for tests or `data/signal-matrix.db`).
+ */
+export async function openDatabase(optionsOrPath = {}) {
+  const opts =
+    typeof optionsOrPath === 'string' ? { dbPath: optionsOrPath } : optionsOrPath || {};
+
+  let adapter;
+  if (opts.libsqlClient) {
+    adapter = createLibsqlAdapter(opts.libsqlClient);
+  } else {
+    const tursoUrl = (opts.url ?? process.env.TURSO_DATABASE_URL ?? '').trim();
+    if (tursoUrl && opts.dbPath !== ':memory:') {
+      const authToken = (opts.authToken ?? process.env.TURSO_AUTH_TOKEN ?? '').trim() || undefined;
+      const client = createClient({ url: tursoUrl, authToken });
+      adapter = createLibsqlAdapter(client);
+    } else {
+      const resolvedPath =
+        opts.dbPath || process.env.DB_PATH || path.resolve(process.cwd(), 'data', 'signal-matrix.db');
+      adapter = await createLocalSqliteAdapter(resolvedPath);
+    }
   }
 
-  return db;
+  await initDatabaseSchema(adapter);
+  return adapter;
 }
 
 /**
@@ -131,26 +223,28 @@ function getCanonicalDailyPuzzle(dateKey, nowMs = Date.now(), access = 'read') {
  * so the daily comparison bell curve is meaningful even on a brand-new server.
  * Tagged with `is_seed = 1` so real user submissions blend seamlessly alongside it.
  */
-export function ensureCommunityBaseline(db, dateKey, nowMs = Date.now()) {
+export async function ensureCommunityBaseline(db, dateKey, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'read');
   const parNodes = puzzle.parNodes;
 
-  const existing = db
-    .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ?')
-    .get(dateKey);
+  const existing = await db.get(
+    'SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ?',
+    dateKey
+  );
 
-  if (existing && existing.cnt >= 45) return;
+  if (existing && Number(existing.cnt) >= 45) return;
 
   const rng = createSeededRng(`community-baseline:${dateKey}`);
   const nowIso = new Date().toISOString();
-  const insert = db.prepare(`
+  const insertSql = `
     INSERT OR IGNORE INTO daily_submissions
       (date_key, player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used, is_seed, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `);
+  `;
 
   // Box-Muller normal-ish distribution centered around ~52s with natural right skew
   const cohortSize = 64;
+  const statements = [];
   for (let i = 0; i < cohortSize; i++) {
     const u1 = Math.max(0.0001, rng());
     const u2 = rng();
@@ -164,17 +258,22 @@ export function ensureCommunityBaseline(db, dateKey, nowMs = Date.now()) {
     const bonusComplete = rng() < 0.62 ? 1 : 0;
     const hintsUsed = rng() < 0.18 ? 1 : 0;
 
-    insert.run(
-      dateKey,
-      `seed-${dateKey}-${i}`,
-      elapsedSec,
-      nodesUsed,
-      parNodes,
-      bonusComplete,
-      hintsUsed,
-      nowIso
-    );
+    statements.push({
+      sql: insertSql,
+      args: [
+        dateKey,
+        `seed-${dateKey}-${i}`,
+        elapsedSec,
+        nodesUsed,
+        parNodes,
+        bonusComplete,
+        hintsUsed,
+        nowIso,
+      ],
+    });
   }
+
+  await db.batch(statements);
 }
 
 /**
@@ -188,21 +287,20 @@ export function computeScoreAndBolts(input) {
 }
 
 /** Computes a player's aggregated Daily stats and history from `daily_sessions`. */
-export function getPlayerStats(db, playerId, referenceDateKey = null, nowMs = Date.now()) {
+export async function getPlayerStats(db, playerId, referenceDateKey = null, nowMs = Date.now()) {
   if (referenceDateKey !== null) {
     const check = validateDailyDateKey(referenceDateKey, nowMs, 'read');
     if (!check.ok) {
       throw new ValidationError(check.error);
     }
   }
-  const rows = db
-    .prepare(
-      `SELECT date_key, nodes_used, par_nodes, elapsed_sec, bonus_complete, hints_used
-       FROM daily_sessions
-       WHERE player_id = ? AND completed = 1
-       ORDER BY date_key ASC`
-    )
-    .all(playerId);
+  const rows = await db.all(
+    `SELECT date_key, nodes_used, par_nodes, elapsed_sec, bonus_complete, hints_used
+     FROM daily_sessions
+     WHERE player_id = ? AND completed = 1
+     ORDER BY date_key ASC`,
+    playerId
+  );
 
   const history = {};
   let optimalCount = 0;
@@ -275,14 +373,16 @@ function validateInProgressPlaced(puzzle, rawPlaced) {
 }
 
 /** Fetches a player's session state for `dateKey` with authoritative elapsed & cooldown timings. */
-export function getDailySession(db, playerId, dateKey, nowMs = Date.now()) {
+export async function getDailySession(db, playerId, dateKey, nowMs = Date.now()) {
   const check = validateDailyDateKey(dateKey, nowMs, 'read');
   if (!check.ok) {
     throw new ValidationError(check.error);
   }
-  const row = db
-    .prepare('SELECT * FROM daily_sessions WHERE player_id = ? AND date_key = ?')
-    .get(playerId, dateKey);
+  const row = await db.get(
+    'SELECT * FROM daily_sessions WHERE player_id = ? AND date_key = ?',
+    playerId,
+    dateKey
+  );
 
   if (!row) return null;
 
@@ -315,39 +415,53 @@ export function getDailySession(db, playerId, dateKey, nowMs = Date.now()) {
 }
 
 /** Starts (or idempotently retrieves) a player's Daily Challenge session timestamp. */
-export function startDailySession(db, playerId, dateKey, nowMs = Date.now()) {
+export async function startDailySession(db, playerId, dateKey, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
   const canonicalPar = puzzle.parNodes;
   const nowIso = new Date(nowMs).toISOString();
-  const existing = db
-    .prepare('SELECT started_at FROM daily_sessions WHERE player_id = ? AND date_key = ?')
-    .get(playerId, dateKey);
+  const existing = await db.get(
+    'SELECT started_at FROM daily_sessions WHERE player_id = ? AND date_key = ?',
+    playerId,
+    dateKey
+  );
 
   if (!existing) {
-    db.prepare(
+    await db.run(
       `INSERT INTO daily_sessions
         (player_id, date_key, started_at, last_hint_at, placed_json, hints_used, completed, elapsed_sec, par_nodes, updated_at)
-       VALUES (?, ?, ?, NULL, '{}', 0, 0, 0, ?, ?)`
-    ).run(playerId, dateKey, nowMs, canonicalPar, nowIso);
+       VALUES (?, ?, ?, NULL, '{}', 0, 0, 0, ?, ?)`,
+      playerId,
+      dateKey,
+      nowMs,
+      canonicalPar,
+      nowIso
+    );
   } else if (!existing.started_at) {
-    db.prepare(
-      'UPDATE daily_sessions SET started_at = ?, par_nodes = ?, updated_at = ? WHERE player_id = ? AND date_key = ?'
-    ).run(nowMs, canonicalPar, nowIso, playerId, dateKey);
+    await db.run(
+      'UPDATE daily_sessions SET started_at = ?, par_nodes = ?, updated_at = ? WHERE player_id = ? AND date_key = ?',
+      nowMs,
+      canonicalPar,
+      nowIso,
+      playerId,
+      dateKey
+    );
   }
 
   return getDailySession(db, playerId, dateKey, nowMs);
 }
 
 /** Persists in-progress placements for an active started Daily session without trusting client time or hint counts. */
-export function saveDailyProgress(db, playerId, dateKey, body, nowMs = Date.now()) {
+export async function saveDailyProgress(db, playerId, dateKey, body, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ValidationError('Progress payload must be a JSON object.');
   }
 
-  const existing = db
-    .prepare('SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?')
-    .get(playerId, dateKey);
+  const existing = await db.get(
+    'SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?',
+    playerId,
+    dateKey
+  );
 
   if (!existing || !existing.started_at) {
     throw new ValidationError('Daily session must be started before saving progress.');
@@ -373,11 +487,17 @@ export function saveDailyProgress(db, playerId, dateKey, body, nowMs = Date.now(
   if (!existing.completed) {
     const nowIso = new Date(nowMs).toISOString();
     const authoritativeElapsed = computeLiveDailyElapsedSec(Number(existing.started_at), nowMs);
-    db.prepare(
+    await db.run(
       `UPDATE daily_sessions
        SET placed_json = ?, elapsed_sec = ?, par_nodes = ?, updated_at = ?
-       WHERE player_id = ? AND date_key = ?`
-    ).run(safePlaced, authoritativeElapsed, puzzle.parNodes, nowIso, playerId, dateKey);
+       WHERE player_id = ? AND date_key = ?`,
+      safePlaced,
+      authoritativeElapsed,
+      puzzle.parNodes,
+      nowIso,
+      playerId,
+      dateKey
+    );
   }
 
   return getDailySession(db, playerId, dateKey, nowMs);
@@ -387,17 +507,17 @@ export function saveDailyProgress(db, playerId, dateKey, body, nowMs = Date.now(
  * Authoritatively reveals the next safe Daily hint after enforcing the 20s server cooldown
  * and atomically records hint usage in `daily_sessions` so hints cannot be omitted at submit time.
  */
-export function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.now()) {
+export async function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
   if (body !== undefined && (!body || typeof body !== 'object' || Array.isArray(body))) {
     throw new ValidationError('Hint payload must be a JSON object.');
   }
 
-  const existing = db
-    .prepare(
-      'SELECT completed, started_at, last_hint_at, placed_json, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?'
-    )
-    .get(playerId, dateKey);
+  const existing = await db.get(
+    'SELECT completed, started_at, last_hint_at, placed_json, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?',
+    playerId,
+    dateKey
+  );
 
   if (!existing || !existing.started_at) {
     throw new ValidationError('Daily session must be started before requesting a hint.');
@@ -427,11 +547,10 @@ export function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.
   const nextHintsUsed = Math.min(30, Number(existing.hints_used ?? 0) + 1);
   const authoritativeElapsed = computeLiveDailyElapsedSec(startedAt, nowMs);
 
-  db.prepare(
+  await db.run(
     `UPDATE daily_sessions
      SET placed_json = ?, hints_used = ?, last_hint_at = ?, elapsed_sec = ?, par_nodes = ?, updated_at = ?
-     WHERE player_id = ? AND date_key = ?`
-  ).run(
+     WHERE player_id = ? AND date_key = ?`,
     JSON.stringify(selection.nextPlaced),
     nextHintsUsed,
     nowMs,
@@ -443,7 +562,7 @@ export function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.
   );
 
   return {
-    session: getDailySession(db, playerId, dateKey, nowMs),
+    session: await getDailySession(db, playerId, dateKey, nowMs),
     hint: selection,
     serverNow: nowMs,
   };
@@ -456,7 +575,7 @@ export function requestDailyHint(db, playerId, dateKey, body = {}, nowMs = Date.
  * authoritative `hintsUsed` on the server, and rejects invalid/forged submissions before
  * modifying stats or community data.
  */
-export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) {
+export async function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'mutate');
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ValidationError('Submission payload must be a JSON object.');
@@ -479,9 +598,11 @@ export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) 
     throw new ValidationError('Invalid hintsUsed value.');
   }
 
-  const existing = db
-    .prepare('SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?')
-    .get(playerId, dateKey);
+  const existing = await db.get(
+    'SELECT completed, started_at, hints_used FROM daily_sessions WHERE player_id = ? AND date_key = ?',
+    playerId,
+    dateKey
+  );
 
   if (!existing || !existing.started_at) {
     throw new ValidationError('Daily session must be started before submitting a solution.');
@@ -510,11 +631,10 @@ export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) 
   const safePlaced = JSON.stringify(validation.placed);
 
   if (!existing.completed) {
-    db.prepare(
+    await db.run(
       `UPDATE daily_sessions
        SET placed_json = ?, hints_used = ?, completed = 1, nodes_used = ?, elapsed_sec = ?, bonus_complete = ?, par_nodes = ?, updated_at = ?
-       WHERE player_id = ? AND date_key = ?`
-    ).run(
+       WHERE player_id = ? AND date_key = ?`,
       safePlaced,
       authoritativeHints,
       trustedNodes,
@@ -527,13 +647,12 @@ export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) 
     );
   }
 
-  ensureCommunityBaseline(db, dateKey, nowMs);
+  await ensureCommunityBaseline(db, dateKey, nowMs);
 
-  db.prepare(
+  await db.run(
     `INSERT OR IGNORE INTO daily_submissions
       (date_key, player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used, is_seed, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     dateKey,
     playerId,
     authoritativeElapsedSec,
@@ -545,9 +664,9 @@ export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) 
   );
 
   return {
-    session: getDailySession(db, playerId, dateKey, nowMs),
-    stats: getPlayerStats(db, playerId, dateKey, nowMs),
-    community: getCommunityComparison(db, dateKey, playerId, nowMs),
+    session: await getDailySession(db, playerId, dateKey, nowMs),
+    stats: await getPlayerStats(db, playerId, dateKey, nowMs),
+    community: await getCommunityComparison(db, dateKey, playerId, nowMs),
     canonicalDateKey: getCanonicalDateKey(new Date(nowMs)),
     serverNow: nowMs,
   };
@@ -557,17 +676,16 @@ export function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.now()) 
  * Aggregates all solves for `dateKey` into histogram buckets and percentile rankings
  * so players can compare their solve time and efficiency against everyone else.
  */
-export function getCommunityComparison(db, dateKey, playerId, nowMs = Date.now()) {
+export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'read');
-  ensureCommunityBaseline(db, dateKey, nowMs);
+  await ensureCommunityBaseline(db, dateKey, nowMs);
 
-  const rows = db
-    .prepare(
-      `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used
-       FROM daily_submissions
-       WHERE date_key = ?`
-    )
-    .all(dateKey);
+  const rows = await db.all(
+    `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used
+     FROM daily_submissions
+     WHERE date_key = ?`,
+    dateKey
+  );
 
   const scoredRows = rows.map((r) => {
     const nodesUsed = Number(r.nodes_used);
@@ -740,28 +858,33 @@ export function getCommunityComparison(db, dateKey, playerId, nowMs = Date.now()
 }
 
 /** Saves a custom puzzle and returns a short 6-char ID for friend sharing. */
-export function saveCustomLevel(db, puzzlePayload) {
+export async function saveCustomLevel(db, puzzlePayload) {
   const shortId = crypto.randomBytes(4).toString('base64url').slice(0, 6);
   const title = String(puzzlePayload?.label || 'Custom Matrix').slice(0, 32);
   const nowIso = new Date().toISOString();
 
-  db.prepare(
+  await db.run(
     `INSERT INTO custom_levels (short_id, title, payload_json, plays, solves, created_at)
-     VALUES (?, ?, ?, 0, 0, ?)`
-  ).run(shortId, title, JSON.stringify(puzzlePayload), nowIso);
+     VALUES (?, ?, ?, 0, 0, ?)`,
+    shortId,
+    title,
+    JSON.stringify(puzzlePayload),
+    nowIso
+  );
 
   return { shortId, title };
 }
 
 /** Retrieves a stored custom puzzle by its short ID and increments its play counter. */
-export function getCustomLevel(db, shortId) {
-  const row = db
-    .prepare('SELECT short_id, title, payload_json, plays, solves FROM custom_levels WHERE short_id = ?')
-    .get(shortId);
+export async function getCustomLevel(db, shortId) {
+  const row = await db.get(
+    'SELECT short_id, title, payload_json, plays, solves FROM custom_levels WHERE short_id = ?',
+    shortId
+  );
 
   if (!row) return null;
 
-  db.prepare('UPDATE custom_levels SET plays = plays + 1 WHERE short_id = ?').run(shortId);
+  await db.run('UPDATE custom_levels SET plays = plays + 1 WHERE short_id = ?', shortId);
 
   const payload = JSON.parse(row.payload_json);
   return {
@@ -775,9 +898,10 @@ export function getCustomLevel(db, shortId) {
 }
 
 /** Increments the solve counter for a stored custom puzzle. */
-export function recordCustomLevelSolve(db, shortId) {
-  const result = db
-    .prepare('UPDATE custom_levels SET solves = solves + 1 WHERE short_id = ?')
-    .run(shortId);
+export async function recordCustomLevelSolve(db, shortId) {
+  const result = await db.run(
+    'UPDATE custom_levels SET solves = solves + 1 WHERE short_id = ?',
+    shortId
+  );
   return result.changes > 0;
 }

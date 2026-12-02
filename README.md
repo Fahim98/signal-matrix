@@ -18,7 +18,14 @@ A minimalist daily optical logic puzzle game with a Node + SQLite backend, daily
 - **Date Bounds (Past vs Future Policy)**: Future dates (and pre-`2026-01-01` dates) are rejected with HTTP `400` on all Daily endpoints (`GET`, `community`, `start`, `progress`, `hint`, `submit`). Active play and submissions are restricted to the current canonical UTC day (past-date submissions are closed to prevent streak backfilling and post-hoc community distortion, while historical `GET` stats/community lookups remain readable).
 
 ## Runtime Requirements
-- **Node.js `>= 22.18.0`** (declared in `package.json` `engines.node`; `.nvmrc` targets Node `24` LTS). Node `22.18+` / `24+` is required because the server uses built-in `node:sqlite` (`DatabaseSync`) and unflagged native TypeScript type stripping when importing shared `src/game/*.ts` engine modules directly.
+- **Node.js `24.x`** (declared in `package.json` `engines.node` and `.nvmrc`; `Node 22.18+` or `24+` supports unflagged native TypeScript stripping for `src/game/*.ts` and built-in `node:sqlite` for local development).
+- **Database**: Uses embedded SQLite (`data/signal-matrix.db`) locally by default, and **Turso (`@libsql/client/web`)** automatically when `TURSO_DATABASE_URL` (+ `TURSO_AUTH_TOKEN`) is set.
+
+## Deploy for Free (Vercel Hobby + Turso)
+1. Create a free SQLite database on [Turso](https://turso.tech/) and copy its `TURSO_DATABASE_URL` (`https://...` or `libsql://...`) and `TURSO_AUTH_TOKEN`.
+2. Push this repo to GitHub and import it in [Vercel](https://vercel.com/new) (Hobby plan, `\$0`).
+3. Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in Vercel **Project Settings → Environment Variables**.
+4. Vercel uses `vercel.json` (`npm run build` + `dist/` static frontend + `api/index.ts` serverless router) and provisions Node `24.x` automatically.
 
 ## Quick Start
 

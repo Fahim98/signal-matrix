@@ -44,6 +44,35 @@ class HttpError extends Error {
 }
 
 async function readJsonBody(req) {
+  if ('body' in req && req.body !== undefined) {
+    let parsedBody;
+    try {
+      parsedBody = req.body;
+    } catch {
+      throw new HttpError(400, 'Invalid JSON body');
+    }
+    if (typeof parsedBody === 'string') {
+      if (!parsedBody) return {};
+      try {
+        return JSON.parse(parsedBody);
+      } catch {
+        throw new HttpError(400, 'Invalid JSON body');
+      }
+    }
+    if (Buffer.isBuffer(parsedBody)) {
+      const raw = parsedBody.toString('utf8');
+      if (!raw) return {};
+      try {
+        return JSON.parse(raw);
+      } catch {
+        throw new HttpError(400, 'Invalid JSON body');
+      }
+    }
+    if (typeof parsedBody === 'object' && parsedBody !== null) {
+      return parsedBody;
+    }
+  }
+
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -111,7 +140,11 @@ export function createRequestListener({
   return async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-      const pathname = url.pathname;
+      const rewrittenApiPath = url.searchParams.get('__path');
+      const pathname =
+        rewrittenApiPath !== null
+          ? `/api/${rewrittenApiPath.replace(/^\/+/, '')}`
+          : url.pathname;
       const method = req.method || 'GET';
       const nowMs = now();
 
@@ -141,9 +174,11 @@ export function createRequestListener({
         const playerId = resolvePlayerId(req, url);
 
         if (!action && method === 'GET') {
-          const session = getDailySession(db, playerId, dateKey, nowMs);
-          const stats = getPlayerStats(db, playerId, dateKey, nowMs);
-          const community = getCommunityComparison(db, dateKey, playerId, nowMs);
+          const [session, stats, community] = await Promise.all([
+            getDailySession(db, playerId, dateKey, nowMs),
+            getPlayerStats(db, playerId, dateKey, nowMs),
+            getCommunityComparison(db, dateKey, playerId, nowMs),
+          ]);
           return sendJson(res, 200, {
             session,
             stats,
@@ -154,13 +189,13 @@ export function createRequestListener({
         }
 
         if (action === 'community' && method === 'GET') {
-          const community = getCommunityComparison(db, dateKey, playerId, nowMs);
+          const community = await getCommunityComparison(db, dateKey, playerId, nowMs);
           return sendJson(res, 200, community);
         }
 
         if (action === 'start' && method === 'POST') {
           await readJsonBody(req);
-          const session = startDailySession(db, playerId, dateKey, nowMs);
+          const session = await startDailySession(db, playerId, dateKey, nowMs);
           return sendJson(res, 200, {
             session,
             canonicalDateKey: dateCheck.todayKey,
@@ -170,19 +205,19 @@ export function createRequestListener({
 
         if (action === 'progress' && method === 'PUT') {
           const body = await readJsonBody(req);
-          const session = saveDailyProgress(db, playerId, dateKey, body, nowMs);
+          const session = await saveDailyProgress(db, playerId, dateKey, body, nowMs);
           return sendJson(res, 200, { session });
         }
 
         if (action === 'hint' && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = requestDailyHint(db, playerId, dateKey, body, nowMs);
+          const result = await requestDailyHint(db, playerId, dateKey, body, nowMs);
           return sendJson(res, 200, result);
         }
 
         if (action === 'submit' && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = submitDailyWin(db, playerId, dateKey, body, nowMs);
+          const result = await submitDailyWin(db, playerId, dateKey, body, nowMs);
           return sendJson(res, 200, result);
         }
 
@@ -195,26 +230,26 @@ export function createRequestListener({
         if (!isValidCustomPuzzle(body)) {
           return sendJson(res, 400, { error: 'Invalid custom puzzle payload' });
         }
-        const saved = saveCustomLevel(db, body);
+        const saved = await saveCustomLevel(db, body);
         return sendJson(res, 201, saved);
       }
 
       const levelSolveMatch = pathname.match(/^\/api\/levels\/([A-Za-z0-9_-]{4,16})\/solve$/);
       if (levelSolveMatch && method === 'POST') {
-        const updated = recordCustomLevelSolve(db, levelSolveMatch[1]);
+        const updated = await recordCustomLevelSolve(db, levelSolveMatch[1]);
         if (!updated) return sendJson(res, 404, { error: 'Custom puzzle not found' });
         return sendJson(res, 200, { ok: true });
       }
 
       const levelMatch = pathname.match(/^\/api\/levels\/([A-Za-z0-9_-]{4,16})$/);
       if (levelMatch && method === 'GET') {
-        const level = getCustomLevel(db, levelMatch[1]);
+        const level = await getCustomLevel(db, levelMatch[1]);
         if (!level) return sendJson(res, 404, { error: 'Custom puzzle not found' });
         return sendJson(res, 200, level);
       }
 
       // Serve production static files from `dist/` when built (single-port production deployment)
-      if (method === 'GET' && fs.existsSync(distDir)) {
+      if (distDir !== null && method === 'GET' && fs.existsSync(distDir)) {
         const safePath = pathname === '/' ? '/index.html' : pathname;
         const resolved = path.resolve(distDir, `.${safePath}`);
         const fileToServe =
@@ -250,7 +285,7 @@ export function createAppServer(options) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const port = Number(process.env.PORT || 3001);
-  const db = openDatabase();
+  const db = await openDatabase();
   const server = createAppServer({ db });
   server.listen(port, () => {
     console.log(`Signal Matrix API server listening on http://localhost:${port}`);

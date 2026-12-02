@@ -5,8 +5,10 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.mjs';
 import { createRequestListener } from './index.mjs';
+import { createVercelHandler } from './vercel.mjs';
 import { getDailyPuzzleForDateKey } from '../src/game/dailyCore.ts';
 
 describe('backend SQLite API & canonical Daily mode', () => {
@@ -19,9 +21,14 @@ describe('backend SQLite API & canonical Daily mode', () => {
     }
   });
 
-  function setupApp({ initialNowMs = Date.parse('2026-12-01T12:00:00Z') } = {}) {
+  async function setupApp({
+    initialNowMs = Date.parse('2026-12-01T12:00:00Z'),
+    libsqlClient = null,
+  } = {}) {
     let nowMs = initialNowMs;
-    const db = openDatabase(':memory:');
+    const db = libsqlClient
+      ? await openDatabase({ libsqlClient })
+      : await openDatabase(':memory:');
     const listener = createRequestListener({
       db,
       distDir: '__nonexistent__',
@@ -76,7 +83,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   }
 
   it('tracks daily start, progress, authoritative hint, validated submission, and community distribution', async () => {
-    const { call, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T10:00:00Z') });
+    const { call, advanceMs } = await setupApp({ initialNowMs: Date.parse('2026-12-01T10:00:00Z') });
     const dateKey = '2026-12-01';
     const dailyPuzzle = getDailyPuzzleForDateKey(dateKey);
 
@@ -154,7 +161,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
 
   it('prevents fabricated solve times, rejects implausibly fast submissions, and keeps refresh timer consistent', async () => {
     const startMs = Date.parse('2026-12-01T12:00:00Z');
-    const { call, db, advanceMs } = setupApp({ initialNowMs: startMs });
+    const { call, db, advanceMs } = await setupApp({ initialNowMs: startMs });
     const dateKey = '2026-12-01';
     const puzzle = getDailyPuzzleForDateKey(dateKey);
 
@@ -172,9 +179,12 @@ describe('backend SQLite API & canonical Daily mode', () => {
     assert.equal(tooFast.status, 400);
     assert.match(tooFast.json.error, /too quickly/i);
 
-    const realSubsAfterFast = db
-      .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0')
-      .get(dateKey).cnt;
+    const realSubsAfterFast = (
+      await db.get(
+        'SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0',
+        dateKey
+      )
+    ).cnt;
     assert.equal(realSubsAfterFast, 0);
 
     // 2) Refresh/bootstrap keeps authoritative elapsed clock synced to startedAt (even after idle pause)
@@ -204,7 +214,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   });
 
   it('rejects future dates across all endpoints and closes past dates to new submissions', async () => {
-    const { call, db } = setupApp({ initialNowMs: Date.parse('2026-12-01T15:00:00Z') });
+    const { call, db } = await setupApp({ initialNowMs: Date.parse('2026-12-01T15:00:00Z') });
     const futurePuzzle = getDailyPuzzleForDateKey('2026-12-02');
     const pastPuzzle = getDailyPuzzleForDateKey('2026-11-30');
 
@@ -246,14 +256,14 @@ describe('backend SQLite API & canonical Daily mode', () => {
     });
     assert.equal(pastCommunity.status, 200);
 
-    const futureSeeded = db
-      .prepare("SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = '2026-12-02'")
-      .get().cnt;
+    const futureSeeded = (
+      await db.get("SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = '2026-12-02'")
+    ).cnt;
     assert.equal(futureSeeded, 0);
   });
 
   it('requires active Daily session and tracks hint usage authoritatively against forged claims', async () => {
-    const { call, db, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const { call, db, advanceMs } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
     const dateKey = '2026-12-01';
     const puzzle = getDailyPuzzleForDateKey(dateKey);
 
@@ -276,9 +286,9 @@ describe('backend SQLite API & canonical Daily mode', () => {
     });
     assert.equal(noStartProg.status, 400);
 
-    const sessionCheck = db
-      .prepare('SELECT COUNT(*) AS cnt FROM daily_sessions WHERE player_id = ?')
-      .get('no-session').cnt;
+    const sessionCheck = (
+      await db.get('SELECT COUNT(*) AS cnt FROM daily_sessions WHERE player_id = ?', 'no-session')
+    ).cnt;
     assert.equal(sessionCheck, 0);
 
     // Start session, verify hint cooldown (< 20s rejected, >= 20s allowed)
@@ -341,7 +351,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   });
 
   it('rejects forged or invalid Daily submissions without mutating stats or community counts', async () => {
-    const { call, db, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const { call, db, advanceMs } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
     const dateKey = '2026-12-01';
     const puzzle = getDailyPuzzleForDateKey(dateKey);
 
@@ -403,14 +413,17 @@ describe('backend SQLite API & canonical Daily mode', () => {
     assert.equal(afterRes.json.stats.played, 0);
     assert.equal(afterRes.json.community.userResult, null);
 
-    const realSubCount = db
-      .prepare('SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0')
-      .get(dateKey).cnt;
+    const realSubCount = (
+      await db.get(
+        'SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = ? AND is_seed = 0',
+        dateKey
+      )
+    ).cnt;
     assert.equal(realSubCount, 0);
   });
 
   it('derives trusted node count, par, bonus, time, and hints on server regardless of forged client fields', async () => {
-    const { call, advanceMs } = setupApp({ initialNowMs: Date.parse('2026-12-03T12:00:00Z') });
+    const { call, advanceMs } = await setupApp({ initialNowMs: Date.parse('2026-12-03T12:00:00Z') });
     const dateKey = '2026-12-03';
     const puzzle = getDailyPuzzleForDateKey(dateKey);
     assert.equal(puzzle.parNodes, 4);
@@ -538,7 +551,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   });
 
   it('stores, validates, and tracks solves for custom levels with short share IDs', async () => {
-    const { call } = setupApp();
+    const { call } = await setupApp();
 
     const badRes = await call('POST', '/api/levels', {
       body: { label: 'Broken', size: 99, grid: [], targets: [{ r: 0, c: 0 }] },
@@ -580,7 +593,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   });
 
   it('expires currentStreak when a player missed yesterday', async () => {
-    const { call, advanceMs, setNowMs } = setupApp({
+    const { call, advanceMs, setNowMs } = await setupApp({
       initialNowMs: Date.parse('2026-11-28T12:00:00Z'),
     });
     const nov28Puzzle = getDailyPuzzleForDateKey('2026-11-28');
@@ -612,8 +625,153 @@ describe('backend SQLite API & canonical Daily mode', () => {
 
   it('declares minimum supported Node runtime requirements reliably', () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-    assert.equal(pkg.engines?.node, '>=22.18.0');
+    assert.equal(pkg.engines?.node, '24.x');
     assert.ok(fs.existsSync(path.resolve(process.cwd(), '.nvmrc')));
     assert.equal(process.features?.typescript !== undefined, true);
+  });
+
+  it('supports Turso libSQL client adapter with batched baseline writes', async () => {
+    const backing = new DatabaseSync(':memory:');
+    let batchCount = 0;
+
+    const fakeLibsqlClient = {
+      async execute({ sql, args = [] }) {
+        const trimmed = sql.trim().toUpperCase();
+        if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+          const rows = backing.prepare(sql).all(...args);
+          return { rows, rowsAffected: 0 };
+        }
+        const info = backing.prepare(sql).run(...args);
+        return { rows: [], rowsAffected: Number(info.changes ?? 0) };
+      },
+      async executeMultiple(sql) {
+        backing.exec(sql);
+      },
+      async batch(statements) {
+        batchCount += 1;
+        backing.exec('BEGIN IMMEDIATE');
+        try {
+          for (const st of statements) {
+            backing.prepare(st.sql).run(...(st.args ?? []));
+          }
+          backing.exec('COMMIT');
+        } catch (err) {
+          backing.exec('ROLLBACK');
+          throw err;
+        }
+      },
+      close() {
+        backing.close();
+      },
+    };
+
+    const { call, db, advanceMs } = await setupApp({
+      initialNowMs: Date.parse('2026-12-01T12:00:00Z'),
+      libsqlClient: fakeLibsqlClient,
+    });
+    assert.equal(db.kind, 'libsql');
+
+    const dateKey = '2026-12-01';
+    const puzzle = getDailyPuzzleForDateKey(dateKey);
+
+    const startRes = await call('POST', `/api/daily/${dateKey}/start`, {
+      playerId: 'turso-user',
+      body: {},
+    });
+    assert.equal(startRes.status, 200);
+
+    advanceMs(15_000);
+    const submitRes = await call('POST', `/api/daily/${dateKey}/submit`, {
+      playerId: 'turso-user',
+      body: { placed: puzzle.solutionNodes },
+    });
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.json.stats.won, 1);
+    assert.equal(submitRes.json.community.userResult.score, 100);
+    assert.equal(batchCount, 1);
+
+    const customGrid = Array.from({ length: 5 }, () =>
+      Array.from({ length: 5 }, () => ({ type: 'empty' }))
+    );
+    customGrid[0][0] = { type: 'emitter', dir: 'E' };
+    customGrid[0][4] = { type: 'target' };
+    const levelRes = await call('POST', '/api/levels', {
+      body: {
+        label: 'Turso Level',
+        size: 5,
+        emitter: { r: 0, c: 0, dir: 'E' },
+        grid: customGrid,
+        targets: [{ r: 0, c: 4 }],
+        bonuses: [],
+        parNodes: 1,
+        maxNodes: 2,
+        maxSplitters: 0,
+        solutionNodes: {},
+      },
+    });
+    assert.equal(levelRes.status, 201);
+  });
+
+  it('handles Vercel rewritten API paths and pre-parsed req.body payloads cleanly', async () => {
+    let nowMs = Date.parse('2026-12-01T12:00:00Z');
+    const db = await openDatabase(':memory:');
+    cleanups.push(() => db.close());
+    const handler = createVercelHandler({ db, now: () => nowMs });
+    const puzzle = getDailyPuzzleForDateKey('2026-12-01');
+
+    async function invokeVercel(method, urlPath, { body, playerId } = {}) {
+      const req = Readable.from([]);
+      req.method = method;
+      req.url = urlPath;
+      req.headers = {
+        host: 'example.vercel.app',
+        ...(playerId ? { 'x-player-id': playerId } : {}),
+      };
+      if (body !== undefined) {
+        req.body = body;
+      }
+
+      return await new Promise((resolve) => {
+        const chunks = [];
+        let status = 200;
+        const headers = {};
+        const res = {
+          writeHead(code, hdrs) {
+            status = code;
+            Object.assign(headers, hdrs || {});
+          },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolve({ status, headers, json: text ? JSON.parse(text) : null });
+          },
+        };
+        void handler(req, res);
+      });
+    }
+
+    const health = await invokeVercel('GET', '/api/index?__path=health');
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
+    assert.equal(health.json.canonicalDateKey, '2026-12-01');
+
+    const startRes = await invokeVercel('POST', '/api/index?__path=daily/2026-12-01/start', {
+      playerId: 'vercel-friend',
+      body: {},
+    });
+    assert.equal(startRes.status, 200);
+
+    nowMs += 12_000;
+    const submitRes = await invokeVercel('POST', '/api/index?__path=daily/2026-12-01/submit', {
+      playerId: 'vercel-friend',
+      body: { placed: puzzle.solutionNodes, hintsUsed: 0 },
+    });
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.json.stats.won, 1);
+
+    const badJson = await invokeVercel('POST', '/api/index?__path=levels', {
+      body: '{invalid json',
+    });
+    assert.equal(badJson.status, 400);
   });
 });

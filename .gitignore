@@ -5,3 +5,6 @@ data/
 *.db-wal
 *.db-shm
 *.tsbuildinfo
+.env
+.env*.local
+.vercel/
