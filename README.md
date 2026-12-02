@@ -8,6 +8,10 @@ A minimalist daily optical logic puzzle game with a Node + SQLite backend, daily
 - **Custom Level Editor**: 3-step builder with test-play verification (`Tested & Solvable`) and short `?c=<id>` share links stored in SQLite (with `?level=...` URL fallback).
 - **Light & Dark Themes**: Minimalist editorial palette with instant theme switching and Web Audio sound effects.
 
+## Scoring & Hints
+- **100-Point Star/Bolt Tiers**: `60` pts for solving + `20` pts On Par + `20` pts Bonus Star (`⚡⚡⚡` for `100` pts).
+- **Hint Cooldown & Penalties**: Hints unlock after **20 seconds** (with a 20-second cooldown between hints), skip mine-tripping steps, deduct **−15 pts per hint**, and cap your maximum bolts (`1` hint → max `⚡⚡`, `2+` hints → max `⚡`).
+
 ## Quick Start
 
 ```bash
