@@ -40,6 +40,7 @@ import {
 } from './game/api';
 import {
   buildShareText,
+  calculatePuzzleScore,
   clearSavedProgress,
   defaultStats,
   formatDuration,
@@ -51,6 +52,7 @@ import {
   recordDailyWin,
   saveDailyBoard,
 } from './game/daily';
+import { pickSafeNextHint } from './game/hints';
 import { simulateCircuit } from './game/raytrace';
 import {
   buildCustomShareUrl,
@@ -71,11 +73,14 @@ import {
 
 type Mode = 'daily' | 'practice' | 'mega' | 'custom' | 'editor';
 
+const HINT_COOLDOWN_SEC = 20;
+
 interface ModeBoardSnapshot {
   placed: PlacedNodes;
   undoStack: PlacedNodes[];
   elapsedSec: number;
   hintsUsed: number;
+  hintCooldownSec: number;
   hintedKeys: Set<string>;
   timerRunning: boolean;
   solved: boolean;
@@ -146,6 +151,13 @@ export function App() {
   const [community, setCommunity] = useState<CommunityComparison | null>(null);
   const [playerId, setPlayerIdState] = useState<string>(() => getPlayerId());
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
+  const [hintCooldownSec, setHintCooldownSec] = useState<number>(() => {
+    if (hasInitialSharedUrl) return HINT_COOLDOWN_SEC;
+    if ((initialDaily?.hintsUsed ?? 0) === 0 && (initialDaily?.elapsedSec ?? 0) > 0) {
+      return Math.max(0, HINT_COOLDOWN_SEC - (initialDaily?.elapsedSec ?? 0));
+    }
+    return HINT_COOLDOWN_SEC;
+  });
 
   const modeRef = useRef<Mode>(mode);
   modeRef.current = mode;
@@ -251,6 +263,9 @@ export function App() {
           setPlaced(s.placed ?? {});
           setElapsedSec(s.elapsedSec ?? 0);
           setHintsUsed(s.hintsUsed ?? 0);
+          setHintCooldownSec(
+            (s.hintsUsed ?? 0) === 0 ? Math.max(0, HINT_COOLDOWN_SEC - (s.elapsedSec ?? 0)) : HINT_COOLDOWN_SEC
+          );
           setDailyCompleted(Boolean(s.completed));
           setDailyStarted(hasStarted);
           setTimerRunning(hasStarted && !s.completed);
@@ -273,6 +288,7 @@ export function App() {
           setPlaced({});
           setElapsedSec(0);
           setHintsUsed(0);
+          setHintCooldownSec(HINT_COOLDOWN_SEC);
           setDailyCompleted(false);
           setDailyStarted(false);
           setTimerRunning(false);
@@ -297,6 +313,15 @@ export function App() {
     }, 1000);
     return () => window.clearInterval(id);
   }, [timerRunning, mode, sim.solved, puzzle.id]);
+
+  // Tick down the 20-second hint cooldown while playing an unlocked, unsolved board.
+  useEffect(() => {
+    if (mode === 'editor' || isDailyLocked || sim.solved || hintCooldownSec <= 0) return;
+    const id = window.setInterval(() => {
+      setHintCooldownSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [mode, isDailyLocked, sim.solved, hintCooldownSec, puzzle.id]);
 
   // Auto-save today's Daily Matrix board state locally + sync to backend SQLite.
   useEffect(() => {
@@ -501,58 +526,44 @@ export function App() {
     setUndoStack([]);
     setHintedKeys(new Set());
     setHintsUsed(0);
+    setHintCooldownSec(HINT_COOLDOWN_SEC);
     setElapsedSec(0);
     setTimerRunning(false);
     prevSolvedRef.current = false;
     prevHazardRef.current = false;
     sound.playRemove();
-  }, [isDailyLocked, mode, placed, elapsedSec, timerRunning, commitPlacement]);
+  }, [isDailyLocked, mode, placed, hintedKeys.size, elapsedSec, timerRunning, commitPlacement]);
 
-  /** Reveals one piece from `puzzle.solutionNodes`, clearing an off-solution piece if at cap. */
+  /** Reveals one safe solution piece after the 20-second cooldown, skipping mine-tripping steps. */
   const handleHint = useCallback(() => {
     if (isDailyLocked) return;
-    const entries = Object.entries(puzzle.solutionNodes);
-    if (entries.length === 0) {
+    if (Object.keys(puzzle.solutionNodes).length === 0) {
       showToast('Hints are not saved for this custom puzzle.');
       return;
     }
+    if (hintCooldownSec > 0) {
+      showToast(`Wait ${hintCooldownSec}s before using the next hint.`);
+      return;
+    }
 
-    const missing = entries.find(([key, tool]) => placed[key] !== tool);
-    if (!missing) {
+    const selection = pickSafeNextHint(puzzle, placed);
+    if (!selection) {
       showToast('All answer pieces are already placed!');
       return;
     }
 
-    const [hintKey, hintTool] = missing;
-    const next = { ...placed };
-
-    const isReplacingSameCell = next[hintKey] !== undefined;
-    if (!isReplacingSameCell && Object.keys(next).length >= puzzle.maxNodes) {
-      const expendable = Object.keys(next).find((k) => puzzle.solutionNodes[k] !== next[k]);
-      if (expendable) delete next[expendable];
-    }
-    if (
-      hintTool === 'splitter' &&
-      next[hintKey] !== 'splitter' &&
-      Object.values(next).filter((t) => t === 'splitter').length >= puzzle.maxSplitters
-    ) {
-      const extraSplitter = Object.keys(next).find(
-        (k) => next[k] === 'splitter' && puzzle.solutionNodes[k] !== 'splitter'
-      );
-      if (extraSplitter) delete next[extraSplitter];
-    }
-
-    next[hintKey] = hintTool;
-    commitPlacement(next);
+    commitPlacement(selection.nextPlaced);
     setHintsUsed((h) => h + 1);
-    setHintedKeys((prev) => new Set(prev).add(hintKey));
+    setHintCooldownSec(HINT_COOLDOWN_SEC);
+    setHintedKeys((prev) => new Set(prev).add(selection.key));
     sound.playPlace();
-  }, [puzzle, placed, commitPlacement, showToast, isDailyLocked]);
+  }, [puzzle, placed, commitPlacement, showToast, isDailyLocked, hintCooldownSec]);
 
   /** Unlocks today's Daily board and starts its timer (syncing start timestamp to backend). */
   const handleStartDaily = () => {
     setDailyStarted(true);
     setTimerRunning(true);
+    setHintCooldownSec(HINT_COOLDOWN_SEC);
     sound.playPlace();
     void apiStartDaily(todayKey, dailyPuzzle.parNodes);
   };
@@ -563,6 +574,7 @@ export function App() {
     setElapsedSec(0);
     setTimerRunning(false);
     setHintsUsed(0);
+    setHintCooldownSec(HINT_COOLDOWN_SEC);
     setHintedKeys(new Set());
     prevSolvedRef.current = false;
     prevHazardRef.current = false;
@@ -574,6 +586,7 @@ export function App() {
       undoStack,
       elapsedSec,
       hintsUsed,
+      hintCooldownSec,
       hintedKeys: new Set(hintedKeys),
       timerRunning: false, // Pause background timer when switching away
       solved: sim.solved,
@@ -588,6 +601,7 @@ export function App() {
     setUndoStack(snap.undoStack);
     setElapsedSec(snap.elapsedSec);
     setHintsUsed(snap.hintsUsed);
+    setHintCooldownSec(snap.hintCooldownSec);
     setHintedKeys(new Set(snap.hintedKeys));
     setTimerRunning(snap.timerRunning);
     prevSolvedRef.current = snap.solved;
@@ -614,6 +628,11 @@ export function App() {
     setDailyStarted(savedStarted);
     setTimerRunning(savedStarted && !savedSolved);
     setHintsUsed(source?.hintsUsed ?? 0);
+    setHintCooldownSec(
+      (source?.hintsUsed ?? 0) === 0
+        ? Math.max(0, HINT_COOLDOWN_SEC - (source?.elapsedSec ?? 0))
+        : HINT_COOLDOWN_SEC
+    );
     setDailyCompleted(savedSolved);
     setUndoStack([]);
     setHintedKeys(new Set());
@@ -763,8 +782,13 @@ export function App() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
-  const isOptimal =
-    sim.solved && nodesUsed <= puzzle.parNodes && sim.bonusComplete && hintsUsed === 0;
+  const scoreInfo = calculatePuzzleScore({
+    nodesUsed,
+    parNodes: puzzle.parNodes,
+    bonusComplete: sim.bonusComplete,
+    hintsUsed,
+  });
+  const isOptimal = sim.solved && scoreInfo.bolts === 3;
 
   return (
     <div className="app-shell">
@@ -998,7 +1022,9 @@ export function App() {
                 <div className="victory-text">
                   <div className="victory-title">
                     <Sparkles size={18} />
-                    {isOptimal ? 'PERFECT CIRCUIT! (⚡⚡⚡)' : 'PUZZLE SOLVED!'}
+                    {isOptimal
+                      ? `PERFECT CIRCUIT! (${scoreInfo.boltEmoji} • ${scoreInfo.score}/100)`
+                      : `PUZZLE SOLVED! (${scoreInfo.boltEmoji} • ${scoreInfo.score}/100)`}
                   </div>
                   <p>
                     {nodesUsed} {nodesUsed === 1 ? 'piece' : 'pieces'} used •{' '}
@@ -1008,6 +1034,9 @@ export function App() {
                         ? 'Bonus star collected'
                         : 'Missed optional star'}{' '}
                     • {formatDuration(elapsedSec)}
+                    {hintsUsed > 0
+                      ? ` • ${hintsUsed} hint${hintsUsed > 1 ? 's' : ''} (-${scoreInfo.hintPenalty} pts)`
+                      : ''}
                   </p>
                 </div>
                 <div className="victory-actions">
@@ -1131,14 +1160,21 @@ export function App() {
                   type="button"
                   className="util-btn util-hint"
                   onClick={handleHint}
-                  disabled={isDailyLocked || sim.solved || !hasSolutionHints}
+                  disabled={
+                    isDailyLocked || sim.solved || !hasSolutionHints || hintCooldownSec > 0
+                  }
                   title={
-                    hasSolutionHints
-                      ? 'Place 1 correct piece (H)'
-                      : 'No hints stored for this custom puzzle'
+                    !hasSolutionHints
+                      ? 'No hints stored for this custom puzzle'
+                      : hintCooldownSec > 0
+                        ? `Wait ${hintCooldownSec}s before using a hint`
+                        : 'Place 1 safe piece (H)'
                   }
                 >
-                  <Lightbulb size={16} /> Hint
+                  <Lightbulb size={16} />{' '}
+                  {hasSolutionHints && !sim.solved && !isDailyLocked && hintCooldownSec > 0
+                    ? `Hint (${hintCooldownSec}s)`
+                    : 'Hint'}
                 </button>
               </div>
             </section>

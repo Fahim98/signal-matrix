@@ -10,8 +10,8 @@ interface DailyComparisonChartProps {
 
 /**
  * Krillion-inspired Daily Performance Comparison graph.
- * Shows how the player's solve time and pieces-used compare to everyone else
- * who played today's identical Daily Matrix puzzle.
+ * Shows how the player's solve time, score/bolt tier, and pieces-used compare
+ * to everyone else who played today's identical Daily Matrix puzzle.
  */
 export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
   community,
@@ -19,10 +19,7 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
 }) => {
   if (!community) return null;
 
-  const maxTimePct = Math.max(
-    20,
-    ...community.timeBuckets.map((b) => b.pct)
-  );
+  const maxTimePct = Math.max(20, ...community.timeBuckets.map((b) => b.pct));
 
   return (
     <section className={`comparison-card ${compact ? 'comparison-compact' : ''}`}>
@@ -40,12 +37,18 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
         <div className="percentile-callout">
           <Zap size={16} />
           <span>
-            Faster than <strong>{community.userPercentile}%</strong> of players today
+            <strong>{community.userResult.score}/100</strong> ({'⚡'.repeat(community.userResult.bolts)})
+            {' • '}Faster than <strong>{community.userPercentile}%</strong> today
           </span>
         </div>
       )}
 
       <div className="comparison-metrics">
+        <div className="metric-chip">
+          <span>
+            Avg Score: <strong>{community.avgScore}/100</strong>
+          </span>
+        </div>
         <div className="metric-chip">
           <Clock size={13} />
           <span>
@@ -63,6 +66,33 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Star/Bolt Tiers Breakdown */}
+      {community.tierBuckets && community.tierBuckets.length > 0 && (
+        <div className="chart-section">
+          <span className="chart-subtitle">Star / Bolt Tiers</span>
+          <div className="piece-bars">
+            {community.tierBuckets.map((bucket) => (
+              <div
+                key={bucket.id}
+                className={`piece-row ${bucket.isUserBucket ? 'is-user' : ''}`}
+              >
+                <span className="piece-row-label">
+                  {bucket.label}
+                  {bucket.isUserBucket ? ' • You' : ''}
+                </span>
+                <div className="piece-track">
+                  <div
+                    className="piece-fill"
+                    style={{ width: `${Math.max(4, bucket.pct)}%` }}
+                  />
+                </div>
+                <span className="piece-row-pct">{bucket.pct}%</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Solve Time Histogram */}
       <div className="chart-section">
@@ -103,7 +133,7 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
             >
               <span className="piece-row-label">
                 {bucket.label}
-                {bucket.isUserBucket ? ' (You)' : ''}
+                {bucket.isUserBucket ? ' • You' : ''}
               </span>
               <div className="piece-track">
                 <div

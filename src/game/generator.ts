@@ -391,28 +391,35 @@ function tryBuildPuzzle(
     ),
   ];
 
+  const initialRaySim = simulateCircuit(draftPuzzle, {});
+
   let hazardsPlaced = 0;
   let wallsPlaced = 0;
   for (const cell of prioritized) {
-    if (hazardsPlaced < cfg.hazards) {
+    const cellKey = coordKey(cell.r, cell.c);
+    const onInitialRay = initialRaySim.beamCells.has(cellKey);
+    if (!onInitialRay && hazardsPlaced < cfg.hazards) {
       grid[cell.r][cell.c] = { type: 'hazard' };
       hazardsPlaced++;
     } else if (wallsPlaced < cfg.walls) {
       grid[cell.r][cell.c] = { type: 'wall' };
       wallsPlaced++;
-    } else {
+    } else if (hazardsPlaced < cfg.hazards && !onInitialRay) {
+      grid[cell.r][cell.c] = { type: 'hazard' };
+      hazardsPlaced++;
+    } else if (wallsPlaced >= cfg.walls && hazardsPlaced >= cfg.hazards) {
       break;
     }
   }
 
-  // Final quality checks: solvable with solutionNodes, 0 targets lit empty, no 1-node win.
+  // Final quality checks: solvable with solutionNodes, 0 targets/hazards hit empty, no 1-node win.
   const finalSol = simulateCircuit(draftPuzzle, solutionNodes);
   if (!finalSol.solved || !finalSol.bonusComplete) {
     return null;
   }
 
   const emptySim = simulateCircuit(draftPuzzle, {});
-  if (emptySim.litTargets.size > 0) {
+  if (emptySim.litTargets.size > 0 || emptySim.shortCircuit) {
     return null;
   }
 

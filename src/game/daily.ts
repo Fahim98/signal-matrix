@@ -167,6 +167,8 @@ export function recordDailyWin(
     prevEntry.bonusComplete &&
     prevEntry.hintsUsed === 0;
 
+  const { score, bolts } = calculatePuzzleScore(result);
+
   const updated: DailyStats = {
     played: isFirstWinToday ? stats.played + 1 : stats.played,
     won: isFirstWinToday ? stats.won + 1 : stats.won,
@@ -177,14 +179,59 @@ export function recordDailyWin(
     history: {
       ...stats.history,
       [dateKey]:
-        prevEntry && prevEntry.nodesUsed <= result.nodesUsed
+        prevEntry && (prevEntry.score ?? 0) >= score
           ? prevEntry
-          : result,
+          : { ...result, score, bolts },
     },
   };
 
   saveStats(updated);
   return updated;
+}
+
+export interface ScoreBreakdown {
+  score: number;
+  bolts: 1 | 2 | 3;
+  boltEmoji: string;
+  onPar: boolean;
+  hintPenalty: number;
+}
+
+/**
+ * Pure Star/Bolt Tier scoring (100 max):
+ * - 60 pts base solve + 20 pts On Par + 20 pts Bonus Star - 15 pts per hint (floor 10).
+ * - Bolt cap: 0 hints allows up to 3 bolts (⚡⚡⚡), 1 hint caps at 2 (⚡⚡), 2+ hints cap at 1 (⚡).
+ */
+export function calculatePuzzleScore({
+  nodesUsed,
+  parNodes,
+  bonusComplete,
+  hintsUsed,
+}: {
+  nodesUsed: number;
+  parNodes: number;
+  bonusComplete: boolean;
+  hintsUsed: number;
+}): ScoreBreakdown {
+  const onPar = nodesUsed <= parNodes;
+  const safeHints = Math.max(0, Math.floor(hintsUsed));
+  const hintPenalty = safeHints * 15;
+  const rawScore = 60 + (onPar ? 20 : 0) + (bonusComplete ? 20 : 0) - hintPenalty;
+  const score = Math.max(10, Math.min(100, rawScore));
+
+  let rawBolts: 1 | 2 | 3 = 1;
+  if (onPar && bonusComplete) rawBolts = 3;
+  else if (onPar || bonusComplete) rawBolts = 2;
+
+  const maxBoltsByHints: 1 | 2 | 3 = safeHints >= 2 ? 1 : safeHints === 1 ? 2 : 3;
+  const bolts = Math.min(rawBolts, maxBoltsByHints) as 1 | 2 | 3;
+  return {
+    score,
+    bolts,
+    boltEmoji: '⚡'.repeat(bolts),
+    onPar,
+    hintPenalty,
+  };
 }
 
 /** Formats elapsed seconds as `MM:SS`. */
@@ -205,8 +252,12 @@ export function buildShareText(
   hintsUsed: number
 ): string {
   const nodesUsed = Object.keys(placed).length;
-  const isPar = nodesUsed <= puzzle.parNodes;
-  const stars = sim.bonusComplete && isPar && hintsUsed === 0 ? '⚡⚡⚡' : sim.bonusComplete ? '⚡⚡' : '⚡';
+  const { score, boltEmoji } = calculatePuzzleScore({
+    nodesUsed,
+    parNodes: puzzle.parNodes,
+    bonusComplete: sim.bonusComplete,
+    hintsUsed,
+  });
 
   const rows: string[] = [];
   for (let r = 0; r < puzzle.size; r++) {
@@ -233,7 +284,7 @@ export function buildShareText(
     : `SIGNAL MATRIX — ${puzzle.label}`;
   const hintTag = hintsUsed > 0 ? ` • ${hintsUsed} hint${hintsUsed > 1 ? 's' : ''}` : '';
   return [
-    `${title} ${stars}`,
+    `${title} ${boltEmoji} (${score}/100)`,
     `Nodes: ${nodesUsed}/${puzzle.parNodes} par • ${formatDuration(elapsedSec)}${hintTag}`,
     '',
     ...rows,

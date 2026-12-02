@@ -107,6 +107,8 @@ export interface DailyStats {
       elapsedSec: number;
       bonusComplete: boolean;
       hintsUsed: number;
+      score?: number;
+      bolts?: 1 | 2 | 3;
     }
   >;
 }
@@ -125,17 +127,23 @@ export interface CommunityComparison {
   avgTimeSec: number;
   medianTimeSec: number;
   avgNodes: number;
+  avgScore: number;
   parRatePct: number;
   bonusRatePct: number;
   userPercentile: number | null;
+  userScorePercentile: number | null;
   userResult: {
     elapsedSec: number;
     nodesUsed: number;
     parNodes: number;
     bonusComplete: boolean;
+    hintsUsed: number;
+    score: number;
+    bolts: 1 | 2 | 3;
   } | null;
   timeBuckets: CommunityBucket[];
   pieceBuckets: CommunityBucket[];
+  tierBuckets: CommunityBucket[];
 }
 
 export interface DailySessionState {

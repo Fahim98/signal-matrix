@@ -94,6 +94,9 @@ describe('backend SQLite API', () => {
 
     assert.equal(submitJson.stats.won, 1);
     assert.equal(submitJson.stats.optimalCount, 1);
+    assert.equal(submitJson.community.userResult.score, 100);
+    assert.equal(submitJson.community.userResult.bolts, 3);
+    assert.ok(submitJson.community.avgScore > 0);
     assert.ok(submitJson.community.totalPlayers >= 65);
     assert.ok(submitJson.community.userPercentile >= 80);
 
@@ -103,19 +106,30 @@ describe('backend SQLite API', () => {
     const userPieceBucket = submitJson.community.pieceBuckets.find((b) => b.isUserBucket);
     assert.equal(userPieceBucket?.id, 'par');
 
-    // Second player submits slower time and increments live totalPlayers
+    const userTierBucket = submitJson.community.tierBuckets.find((b) => b.isUserBucket);
+    assert.equal(userTierBucket?.id, 'b3');
+
+    // Second player uses 1 hint (5 pieces > par 4, no bonus -> 60 - 15 = 45 pts, 1 bolt)
     const submit2Res = await call('POST', `/api/daily/${dateKey}/submit`, {
       playerId: 'player-b',
       body: {
-        placed: { '1,1': 'slash' },
+        placed: {
+          '1,1': 'slash',
+          '1,2': 'slash',
+          '1,3': 'slash',
+          '1,4': 'slash',
+          '2,1': 'backslash',
+        },
         nodesUsed: 5,
         parNodes: 4,
         elapsedSec: 75,
         bonusComplete: false,
-        hintsUsed: 0,
+        hintsUsed: 1,
       },
     });
     assert.equal(submit2Res.status, 200);
+    assert.equal(submit2Res.json.community.userResult.score, 45);
+    assert.equal(submit2Res.json.community.userResult.bolts, 1);
     assert.equal(submit2Res.json.community.totalPlayers, submitJson.community.totalPlayers + 1);
   });
 

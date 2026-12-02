@@ -1572,7 +1572,7 @@ button {
 
 .piece-row {
   display: grid;
-  grid-template-columns: 118px 1fr 38px;
+  grid-template-columns: 168px 1fr 38px;
   align-items: center;
   gap: 8px;
   font-size: 0.76rem;
@@ -1647,5 +1647,8 @@ button {
   }
   .tile-guide-grid {
     grid-template-columns: 1fr;
+  }
+  .piece-row {
+    grid-template-columns: 138px 1fr 34px;
   }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { getDailyPuzzle, getPracticePuzzle } from './daily';
+import { calculatePuzzleScore, getDailyPuzzle, getPracticePuzzle } from './daily';
+import { pickSafeNextHint } from './hints';
 import { simulateCircuit } from './raytrace';
 import { decodeCustomLevel, encodeCustomLevel } from './shareCode';
 import { FixedCell, PlacedNodes, Puzzle } from './types';
@@ -164,5 +165,104 @@ describe('custom level sharing codec', () => {
     expect(decoded).not.toBeNull();
     expect(decoded!.maxSplitters).toBe(2);
     expect(decoded!.solutionNodes).toEqual({ '2,2': 'slash' });
+  });
+});
+
+describe('safe hint selector', () => {
+  it('skips upstream nodes that throw the beam directly into an overload mine', () => {
+    const p = makeBlankPuzzle(5);
+    p.emitter = { r: 0, c: 1, dir: 'S' };
+    p.grid[0][1] = { type: 'emitter', dir: 'S' };
+    p.grid[2][4] = { type: 'hazard' };
+    p.grid[0][3] = { type: 'target' };
+    p.targets = [{ r: 0, c: 3 }];
+    p.parNodes = 2;
+    p.maxNodes = 3;
+    // Insertion order intentionally puts the dangerous upstream mirror first
+    p.solutionNodes = {
+      '2,1': 'backslash',
+      '2,3': 'slash',
+    };
+
+    const h1 = pickSafeNextHint(p, {});
+    expect(h1).not.toBeNull();
+    expect(h1!.key).toBe('2,3');
+    expect(simulateCircuit(p, h1!.nextPlaced).shortCircuit).toBe(false);
+
+    const h2 = pickSafeNextHint(p, h1!.nextPlaced);
+    expect(h2).not.toBeNull();
+    expect(h2!.key).toBe('2,1');
+    const finalSim = simulateCircuit(p, h2!.nextPlaced);
+    expect(finalSim.shortCircuit).toBe(false);
+    expect(finalSim.solved).toBe(true);
+  });
+
+  it('never short-circuits across step-by-step hints on 100 generated boards', () => {
+    const samples = [
+      ...Array.from({ length: 30 }, (_, i) => getPracticePuzzle('daily', i + 1)),
+      ...Array.from({ length: 30 }, (_, i) => getPracticePuzzle('warmup', i + 1)),
+      ...Array.from({ length: 20 }, (_, i) => getPracticePuzzle('expert', i + 1)),
+      ...Array.from({ length: 20 }, (_, i) => getPracticePuzzle('mega', i + 1)),
+    ];
+
+    for (const p of samples) {
+      let current: PlacedNodes = {};
+      for (let step = 0; step < Object.keys(p.solutionNodes).length + 2; step++) {
+        const next = pickSafeNextHint(p, current);
+        if (!next) break;
+        current = next.nextPlaced;
+        const sim = simulateCircuit(p, current);
+        expect(sim.shortCircuit).toBe(false);
+        if (sim.solved) break;
+      }
+      expect(simulateCircuit(p, current).solved).toBe(true);
+    }
+  });
+});
+
+describe('star and bolt tier scoring', () => {
+  it('rewards optimal runs with 100 pts / 3 bolts and penalizes hints', () => {
+    expect(
+      calculatePuzzleScore({ nodesUsed: 4, parNodes: 4, bonusComplete: true, hintsUsed: 0 })
+    ).toEqual({
+      score: 100,
+      bolts: 3,
+      boltEmoji: '⚡⚡⚡',
+      onPar: true,
+      hintPenalty: 0,
+    });
+
+    // 1 hint: -15 pts and capped at 2 bolts even if On Par + Star
+    expect(
+      calculatePuzzleScore({ nodesUsed: 4, parNodes: 4, bonusComplete: true, hintsUsed: 1 })
+    ).toEqual({
+      score: 85,
+      bolts: 2,
+      boltEmoji: '⚡⚡',
+      onPar: true,
+      hintPenalty: 15,
+    });
+
+    // 2 hints: -30 pts and capped at 1 bolt
+    expect(
+      calculatePuzzleScore({ nodesUsed: 4, parNodes: 4, bonusComplete: true, hintsUsed: 2 })
+    ).toEqual({
+      score: 70,
+      bolts: 1,
+      boltEmoji: '⚡',
+      onPar: true,
+      hintPenalty: 30,
+    });
+
+    // Over Par + missed star + heavy hints clamps safely at 10 pts
+    expect(
+      calculatePuzzleScore({ nodesUsed: 6, parNodes: 4, bonusComplete: false, hintsUsed: 5 })
+    ).toEqual({
+      score: 10,
+      bolts: 1,
+      boltEmoji: '⚡',
+      onPar: false,
+      hintPenalty: 75,
+    });
   });
 });

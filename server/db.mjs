@@ -144,6 +144,26 @@ function getPreviousDateKey(dateKey) {
   return `${yy}-${mm}-${dd}`;
 }
 
+/**
+ * Pure Star/Bolt Tier scoring (100 max):
+ * 60 base + 20 On Par + 20 Bonus Star - 15 per hint (min 10).
+ * Hints also cap maximum bolts: 1 hint -> max 2 bolts, 2+ hints -> max 1 bolt.
+ */
+export function computeScoreAndBolts({ nodesUsed, parNodes, bonusComplete, hintsUsed }) {
+  const onPar = nodesUsed <= parNodes;
+  const safeHints = Math.max(0, Math.floor(hintsUsed || 0));
+  const rawScore = 60 + (onPar ? 20 : 0) + (bonusComplete ? 20 : 0) - safeHints * 15;
+  const score = Math.max(10, Math.min(100, rawScore));
+
+  let rawBolts = 1;
+  if (onPar && bonusComplete) rawBolts = 3;
+  else if (onPar || bonusComplete) rawBolts = 2;
+
+  const maxBoltsByHints = safeHints >= 2 ? 1 : safeHints === 1 ? 2 : 3;
+  const bolts = Math.min(rawBolts, maxBoltsByHints);
+  return { score, bolts };
+}
+
 /** Computes a player's aggregated Daily stats and history from `daily_sessions`. */
 export function getPlayerStats(db, playerId, referenceDateKey = null) {
   const rows = db
@@ -167,12 +187,21 @@ export function getPlayerStats(db, playerId, referenceDateKey = null) {
     const parNodes = Number(row.par_nodes ?? 4);
     const hintsUsed = Number(row.hints_used ?? 0);
 
+    const { score, bolts } = computeScoreAndBolts({
+      nodesUsed,
+      parNodes,
+      bonusComplete,
+      hintsUsed,
+    });
+
     history[row.date_key] = {
       nodesUsed,
       parNodes,
       elapsedSec: Number(row.elapsed_sec ?? 0),
       bonusComplete,
       hintsUsed,
+      score,
+      bolts,
     };
 
     if (nodesUsed <= parNodes && bonusComplete && hintsUsed === 0) {
@@ -362,47 +391,77 @@ export function getCommunityComparison(db, dateKey, playerId, parNodesHint = 5) 
 
   const rows = db
     .prepare(
-      `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete
+      `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used
        FROM daily_submissions
        WHERE date_key = ?`
     )
     .all(dateKey);
 
-  const totalPlayers = rows.length;
-  const times = rows.map((r) => Number(r.elapsed_sec)).sort((a, b) => a - b);
+  const scoredRows = rows.map((r) => {
+    const nodesUsed = Number(r.nodes_used);
+    const parNodes = Number(r.par_nodes);
+    const bonusComplete = Boolean(r.bonus_complete);
+    const hintsUsed = Number(r.hints_used ?? 0);
+    const { score, bolts } = computeScoreAndBolts({
+      nodesUsed,
+      parNodes,
+      bonusComplete,
+      hintsUsed,
+    });
+    return {
+      ...r,
+      elapsedSec: Number(r.elapsed_sec),
+      nodesUsed,
+      parNodes,
+      bonusComplete,
+      hintsUsed,
+      score,
+      bolts,
+    };
+  });
+
+  const totalPlayers = scoredRows.length;
+  const times = scoredRows.map((r) => r.elapsedSec).sort((a, b) => a - b);
   const avgTimeSec =
     totalPlayers > 0 ? Math.round(times.reduce((sum, t) => sum + t, 0) / totalPlayers) : 0;
   const medianTimeSec = totalPlayers > 0 ? times[Math.floor(totalPlayers / 2)] : 0;
 
   const avgNodes =
     totalPlayers > 0
-      ? Number((rows.reduce((sum, r) => sum + Number(r.nodes_used), 0) / totalPlayers).toFixed(1))
+      ? Number((scoredRows.reduce((sum, r) => sum + r.nodesUsed, 0) / totalPlayers).toFixed(1))
+      : 0;
+  const avgScore =
+    totalPlayers > 0
+      ? Math.round(scoredRows.reduce((sum, r) => sum + r.score, 0) / totalPlayers)
       : 0;
 
-  const parSolvers = rows.filter((r) => Number(r.nodes_used) <= Number(r.par_nodes)).length;
-  const bonusSolvers = rows.filter((r) => Boolean(r.bonus_complete)).length;
+  const parSolvers = scoredRows.filter((r) => r.nodesUsed <= r.parNodes).length;
+  const bonusSolvers = scoredRows.filter((r) => r.bonusComplete).length;
   const parRatePct = totalPlayers > 0 ? Math.round((parSolvers / totalPlayers) * 100) : 0;
   const bonusRatePct = totalPlayers > 0 ? Math.round((bonusSolvers / totalPlayers) * 100) : 0;
 
-  const userRow = rows.find((r) => r.player_id === playerId) || null;
-  const userTime = userRow ? Number(userRow.elapsed_sec) : null;
-  const userNodes = userRow ? Number(userRow.nodes_used) : null;
-  const userPar = userRow ? Number(userRow.par_nodes) : parNodesHint;
+  const userRow = scoredRows.find((r) => r.player_id === playerId) || null;
+  const userTime = userRow ? userRow.elapsedSec : null;
+  const userNodes = userRow ? userRow.nodesUsed : null;
+  const userPar = userRow ? userRow.parNodes : parNodesHint;
 
   // Percentile: percentage of players whose solve time was strictly slower than the user's.
   let userPercentile = null;
-  if (userTime !== null && totalPlayers > 1) {
-    const slowerCount = rows.filter(
-      (r) => r.player_id !== playerId && Number(r.elapsed_sec) > userTime
+  let userScorePercentile = null;
+  if (userRow && totalPlayers > 1) {
+    const slowerCount = scoredRows.filter(
+      (r) => r.player_id !== playerId && r.elapsedSec > userTime
     ).length;
     userPercentile = Math.round((slowerCount / (totalPlayers - 1)) * 100);
+
+    const lowerScoreCount = scoredRows.filter(
+      (r) => r.player_id !== playerId && r.score < userRow.score
+    ).length;
+    userScorePercentile = Math.round((lowerScoreCount / (totalPlayers - 1)) * 100);
   }
 
   const timeBuckets = TIME_BUCKETS.map((b) => {
-    const count = rows.filter((r) => {
-      const t = Number(r.elapsed_sec);
-      return t >= b.min && t <= b.max;
-    }).length;
+    const count = scoredRows.filter((r) => r.elapsedSec >= b.min && r.elapsedSec <= b.max).length;
     const pct = totalPlayers > 0 ? Math.round((count / totalPlayers) * 100) : 0;
     const isUserBucket = userTime !== null && userTime >= b.min && userTime <= b.max;
     return {
@@ -418,25 +477,25 @@ export function getCommunityComparison(db, dateKey, playerId, parNodesHint = 5) 
     {
       id: 'par',
       label: 'On Par (Optimal)',
-      match: (r) => Number(r.nodes_used) <= Number(r.par_nodes),
+      match: (r) => r.nodesUsed <= r.parNodes,
       isUser: userNodes !== null && userNodes <= userPar,
     },
     {
       id: 'plus1',
       label: 'Par + 1',
-      match: (r) => Number(r.nodes_used) === Number(r.par_nodes) + 1,
+      match: (r) => r.nodesUsed === r.parNodes + 1,
       isUser: userNodes !== null && userNodes === userPar + 1,
     },
     {
       id: 'plus2',
       label: 'Par + 2+',
-      match: (r) => Number(r.nodes_used) >= Number(r.par_nodes) + 2,
+      match: (r) => r.nodesUsed >= r.parNodes + 2,
       isUser: userNodes !== null && userNodes >= userPar + 2,
     },
   ];
 
   const pieceBuckets = pieceCategories.map((cat) => {
-    const count = rows.filter(cat.match).length;
+    const count = scoredRows.filter(cat.match).length;
     const pct = totalPlayers > 0 ? Math.round((count / totalPlayers) * 100) : 0;
     return {
       id: cat.id,
@@ -447,25 +506,64 @@ export function getCommunityComparison(db, dateKey, playerId, parNodesHint = 5) 
     };
   });
 
+  const tierCategories = [
+    {
+      id: 'b3',
+      label: '⚡⚡⚡ Perfect (100 pts)',
+      match: (r) => r.bolts === 3,
+      isUser: userRow?.bolts === 3,
+    },
+    {
+      id: 'b2',
+      label: '⚡⚡ Strong (80–85 pts)',
+      match: (r) => r.bolts === 2,
+      isUser: userRow?.bolts === 2,
+    },
+    {
+      id: 'b1',
+      label: '⚡ Cleared (≤70 pts)',
+      match: (r) => r.bolts === 1,
+      isUser: userRow?.bolts === 1,
+    },
+  ];
+
+  const tierBuckets = tierCategories.map((cat) => {
+    const count = scoredRows.filter(cat.match).length;
+    const pct = totalPlayers > 0 ? Math.round((count / totalPlayers) * 100) : 0;
+    return {
+      id: cat.id,
+      label: cat.label,
+      count,
+      pct,
+      isUserBucket: Boolean(cat.isUser),
+    };
+  });
+
   return {
     dateKey,
     totalPlayers,
     avgTimeSec,
     medianTimeSec,
     avgNodes,
+    avgScore,
     parRatePct,
     bonusRatePct,
     userPercentile,
+    userScorePercentile,
     userResult: userRow
       ? {
-          elapsedSec: Number(userRow.elapsed_sec),
-          nodesUsed: Number(userRow.nodes_used),
-          parNodes: Number(userRow.par_nodes),
-          bonusComplete: Boolean(userRow.bonus_complete),
+          elapsedSec: userRow.elapsedSec,
+          nodesUsed: userRow.nodesUsed,
+          parNodes: userRow.parNodes,
+          bonusComplete: userRow.bonusComplete,
+          hintsUsed: userRow.hintsUsed,
+          score: userRow.score,
+          bolts: userRow.bolts,
         }
       : null,
     timeBuckets,
     pieceBuckets,
+    tierBuckets,
   };
 }
 
