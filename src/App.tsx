@@ -38,6 +38,8 @@ import {
   fetchDailyBootstrap,
   fetchServerHealth,
   getPlayerId,
+  looksLikeSharedPuzzleUrl,
+  resolveSharedPuzzleInput,
   setPlayerId,
 } from './game/api';
 import {
@@ -215,6 +217,14 @@ export function App() {
   const [showStats, setShowStats] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [customTransition, setCustomTransition] = useState<{
+    phase: 'leaving' | 'entering';
+    label: string;
+  } | null>(() =>
+    initialSharedPuzzle ? { phase: 'entering', label: initialSharedPuzzle.label } : null
+  );
+  const transitionTimersRef = useRef<number[]>([]);
+  const pastePendingRef = useRef<boolean>(false);
 
   // Recompute the full laser circuit whenever the board or pieces change.
   const sim = useMemo(() => simulateCircuit(puzzle, placed), [puzzle, placed]);
@@ -225,6 +235,25 @@ export function App() {
   const splittersUsed = Object.values(placed).filter((t) => t === 'splitter').length;
   const hasSolutionHints = Object.keys(puzzle.solutionNodes).length > 0;
   const isDailyLocked = mode === 'daily' && !dailyStarted && !sim.solved;
+
+  const clearTransitionTimers = useCallback(() => {
+    for (const id of transitionTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    transitionTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    if (initialSharedPuzzle) {
+      const id = window.setTimeout(() => {
+        setCustomTransition(null);
+      }, 520);
+      transitionTimersRef.current.push(id);
+    }
+    return () => {
+      clearTransitionTimers();
+    };
+  }, [initialSharedPuzzle, clearTransitionTimers]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -243,16 +272,7 @@ export function App() {
     void apiLoadCustomLevel(initialShortCode).then((loaded) => {
       if (cancelled) return;
       if (loaded) {
-        setCustomPuzzle(loaded);
-        setMode('custom');
-        setPlaced({});
-        setUndoStack([]);
-        setElapsedSec(0);
-        setTimerRunning(false);
-        setHintsUsed(0);
-        setHintedKeys(new Set());
-        prevSolvedRef.current = false;
-        prevHazardRef.current = false;
+        playCustomLevelRef.current(loaded, { animateTransfer: true });
       } else {
         showToast('Shared custom level not found — switched to Daily.');
         setMode('daily');
@@ -858,6 +878,8 @@ export function App() {
   };
 
   const switchToDaily = () => {
+    clearTransitionTimers();
+    setCustomTransition(null);
     const latestKey = getCanonicalDateKey(new Date(getAuthoritativeNowMs()));
     const rolledOver = latestKey !== todayKeyRef.current;
     if (mode === 'daily' && !rolledOver) return;
@@ -910,6 +932,8 @@ export function App() {
   };
 
   const startPractice = (diff: Difficulty, nextIdx?: number, preserveSnapshot = false) => {
+    clearTransitionTimers();
+    setCustomTransition(null);
     saveCurrentModeSnapshot();
     setMode('practice');
     setPracticeDifficulty(diff);
@@ -925,6 +949,8 @@ export function App() {
   };
 
   const startMega = (nextIdx?: number, preserveSnapshot = false) => {
+    clearTransitionTimers();
+    setCustomTransition(null);
     saveCurrentModeSnapshot();
     setMode('mega');
     if (nextIdx !== undefined) {
@@ -938,13 +964,38 @@ export function App() {
     megaSnapshotRef.current = null;
   };
 
-  const playCustomLevel = (custom: Puzzle) => {
-    saveCurrentModeSnapshot();
-    setCustomPuzzle(custom);
-    setMode('custom');
-    resetBoardMeta();
-    customSnapshotRef.current = null;
+  const playCustomLevel = (custom: Puzzle, options?: { animateTransfer?: boolean }) => {
+    clearTransitionTimers();
+
+    const activateCustomBoard = () => {
+      saveCurrentModeSnapshot();
+      setCustomPuzzle(custom);
+      setMode('custom');
+      resetBoardMeta();
+      customSnapshotRef.current = null;
+      setCustomTransition({ phase: 'entering', label: custom.label });
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      const clearId = window.setTimeout(() => {
+        setCustomTransition(null);
+      }, 540);
+      transitionTimersRef.current.push(clearId);
+    };
+
+    if (!options?.animateTransfer) {
+      activateCustomBoard();
+      return;
+    }
+
+    setCustomTransition({ phase: 'leaving', label: custom.label });
+    const swapId = window.setTimeout(() => {
+      activateCustomBoard();
+    }, 280);
+    transitionTimersRef.current.push(swapId);
   };
+  const playCustomLevelRef = useRef(playCustomLevel);
+  playCustomLevelRef.current = playCustomLevel;
 
   const handleShareResult = async () => {
     const text = buildShareText(puzzle, placed, sim, elapsedSec, hintsUsed);
@@ -1002,6 +1053,40 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mode, isDailyLocked, showHelp, showStats, handleUndo, handleReset, handleHint]);
+
+  // Allow pasting a friend's shared `?c=` / `?level=` URL directly on any board page
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const text = e.clipboardData?.getData('text') ?? '';
+      if (!looksLikeSharedPuzzleUrl(text) || pastePendingRef.current) return;
+
+      e.preventDefault();
+      pastePendingRef.current = true;
+      void resolveSharedPuzzleInput(text)
+        .then((loaded) => {
+          if (loaded) {
+            playCustomLevelRef.current(loaded, { animateTransfer: true });
+          } else {
+            showToast('Invalid shared circuit link.');
+          }
+        })
+        .finally(() => {
+          pastePendingRef.current = false;
+        });
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [showToast]);
 
   const closeHelp = () => {
     setShowHelp(false);
@@ -1109,6 +1194,8 @@ export function App() {
             type="button"
             className={`mode-pill mode-editor ${mode === 'editor' ? 'active' : ''}`}
             onClick={() => {
+              clearTransitionTimers();
+              setCustomTransition(null);
               saveCurrentModeSnapshot();
               setMode('editor');
             }}
@@ -1158,7 +1245,15 @@ export function App() {
         </div>
       </header>
 
-      <main className="game-stage">
+      <main
+        className={`game-stage ${
+          customTransition?.phase === 'leaving'
+            ? 'is-stage-leaving'
+            : customTransition?.phase === 'entering'
+              ? 'is-stage-entering'
+              : ''
+        }`}
+      >
         {mode === 'editor' ? (
           <LevelEditor onPlayCustom={playCustomLevel} onToast={showToast} />
         ) : (
@@ -1212,6 +1307,8 @@ export function App() {
                     type="button"
                     className="util-btn"
                     onClick={() => {
+                      clearTransitionTimers();
+                      setCustomTransition(null);
                       saveCurrentModeSnapshot();
                       setMode('editor');
                     }}
@@ -1454,6 +1551,23 @@ export function App() {
           </>
         )}
       </main>
+
+      {customTransition?.phase === 'leaving' && (
+        <div className="circuit-transfer-overlay" role="status" aria-live="polite">
+          <div className="circuit-transfer-card">
+            <div className="circuit-transfer-badge">
+              <Zap size={16} />
+              <span>Signal Link Locked</span>
+            </div>
+            <div className="circuit-transfer-title">
+              Entering {customTransition.label || 'Friend’s Circuit'}…
+            </div>
+            <div className="circuit-transfer-track" aria-hidden="true">
+              <span className="circuit-transfer-beam" />
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast-pill">{toast}</div>}
 

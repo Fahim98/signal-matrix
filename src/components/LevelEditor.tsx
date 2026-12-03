@@ -15,13 +15,9 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react';
-import { apiLoadCustomLevel, apiSaveCustomLevel } from '../game/api';
+import { apiSaveCustomLevel, resolveSharedPuzzleInput } from '../game/api';
 import { simulateCircuit } from '../game/raytrace';
-import {
-  buildCustomShareUrl,
-  buildShortCustomShareUrl,
-  decodeCustomLevel,
-} from '../game/shareCode';
+import { buildCustomShareUrl, buildShortCustomShareUrl } from '../game/shareCode';
 import { sound } from '../game/sound';
 import {
   Coord,
@@ -36,7 +32,7 @@ import {
 import { EditorPaintBrush, MatrixBoard } from './MatrixBoard';
 
 interface LevelEditorProps {
-  onPlayCustom: (puzzle: Puzzle) => void;
+  onPlayCustom: (puzzle: Puzzle, options?: { animateTransfer?: boolean }) => void;
   onToast: (msg: string) => void;
 }
 
@@ -74,6 +70,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
   const [verifiedSolution, setVerifiedSolution] = useState<PlacedNodes>({});
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [importInput, setImportInput] = useState<string>('');
+  const [isOpeningLink, setIsOpeningLink] = useState<boolean>(false);
 
   /** Rebuilds a live Puzzle object from the current grid for simulation & sharing. */
   const draftPuzzle: Puzzle = useMemo(() => {
@@ -313,32 +310,20 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = importInput.trim();
-    if (!raw) return;
+    if (!raw || isOpeningLink) return;
 
-    // Check for backend short code (`?c=abc123` or raw 6-char ID)
-    const shortMatch = raw.match(/[?&]c=([A-Za-z0-9_-]{4,16})/);
-    const candidateShortId = shortMatch
-      ? shortMatch[1]
-      : /^[A-Za-z0-9_-]{6}$/.test(raw)
-        ? raw
-        : null;
-
-    if (candidateShortId) {
-      const remotePuzzle = await apiLoadCustomLevel(candidateShortId);
-      if (remotePuzzle) {
-        setImportInput('');
-        onPlayCustom(remotePuzzle);
+    setIsOpeningLink(true);
+    try {
+      const resolved = await resolveSharedPuzzleInput(raw);
+      if (!resolved) {
+        onToast('Invalid level link or code.');
         return;
       }
+      setImportInput('');
+      onPlayCustom(resolved, { animateTransfer: true });
+    } finally {
+      setIsOpeningLink(false);
     }
-
-    const decoded = decodeCustomLevel(raw);
-    if (!decoded) {
-      onToast('Invalid level link or code.');
-      return;
-    }
-    setImportInput('');
-    onPlayCustom(decoded);
   };
 
   return (
@@ -359,7 +344,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
           </div>
 
           <div className="editor-field" style={{ flex: '0 0 auto' }}>
-            <label>Board Size</label>
+            <span className="editor-group-label">Board Size</span>
             <div className="practice-bar">
               {[5, 6, 7, 9].map((s) => (
                 <button
@@ -393,7 +378,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
         {showLimits && (
           <div className="editor-row">
             <div className="editor-field">
-              <label>Max Pieces Allowed</label>
+              <span className="editor-group-label">Max Pieces Allowed</span>
               <div className="stepper">
                 <button
                   type="button"
@@ -416,7 +401,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
             </div>
 
             <div className="editor-field">
-              <label>Max Splitters</label>
+              <span className="editor-group-label">Max Splitters</span>
               <div className="stepper">
                 <button
                   type="button"
@@ -609,8 +594,8 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
               onChange={(e) => setImportInput(e.target.value)}
               placeholder="Paste their shared link here..."
             />
-            <button type="submit" className="secondary-btn">
-              <Link2 size={15} /> Open
+            <button type="submit" className="secondary-btn" disabled={isOpeningLink}>
+              <Link2 size={15} /> {isOpeningLink ? 'Opening…' : 'Open'}
             </button>
           </div>
         </div>

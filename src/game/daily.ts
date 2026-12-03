@@ -5,7 +5,6 @@ import {
   isValidDateKey,
 } from './dailyCore.ts';
 import { generatePuzzle } from './generator.ts';
-import { coordKey } from './types.ts';
 import type { DailyStats, Difficulty, PlacedNodes, Puzzle, SimulationResult } from './types.ts';
 
 export {
@@ -206,7 +205,7 @@ export function formatDuration(sec: number): string {
 }
 
 /**
- * Generates a spoiler-safe emoji result card for sharing on chat/social media.
+ * Generates a concise, spoiler-free score & time share card for chat/social media.
  */
 export function buildShareText(
   puzzle: Puzzle,
@@ -216,41 +215,28 @@ export function buildShareText(
   hintsUsed: number
 ): string {
   const nodesUsed = Object.keys(placed).length;
-  const { score, boltEmoji } = calculatePuzzleScore({
+  const { score, boltEmoji, onPar } = calculatePuzzleScore({
     nodesUsed,
     parNodes: puzzle.parNodes,
     bonusComplete: sim.bonusComplete,
     hintsUsed,
   });
 
-  const rows: string[] = [];
-  for (let r = 0; r < puzzle.size; r++) {
-    let line = '';
-    for (let c = 0; c < puzzle.size; c++) {
-      const k = coordKey(r, c);
-      const fixed = puzzle.grid[r][c];
-      const tool = placed[k];
-      if (fixed.type === 'emitter') line += '🟦';
-      else if (fixed.type === 'target') line += sim.litTargets.has(k) ? '🟩' : '⬜';
-      else if (fixed.type === 'bonus') line += sim.litBonuses.has(k) ? '🟨' : '▫️';
-      else if (fixed.type === 'hazard') line += '🟥';
-      else if (fixed.type === 'wall') line += '⬛';
-      else if (tool === 'splitter') line += '💠';
-      else if (tool) line += '🔷';
-      else if (sim.beamCells.has(k)) line += '🔹';
-      else line += '▫️';
-    }
-    rows.push(line);
-  }
-
   const title = puzzle.puzzleNumber
     ? `SIGNAL MATRIX #${puzzle.puzzleNumber}`
     : `SIGNAL MATRIX — ${puzzle.label}`;
+  const parTag = onPar ? 'On Par' : `+${nodesUsed - puzzle.parNodes} over par`;
+  const bonusTag =
+    puzzle.bonuses.length > 0
+      ? sim.bonusComplete
+        ? ' • Bonus Star ★'
+        : ' • No Bonus Star'
+      : '';
   const hintTag = hintsUsed > 0 ? ` • ${hintsUsed} hint${hintsUsed > 1 ? 's' : ''}` : '';
+
   return [
-    `${title} ${boltEmoji} (${score}/100)`,
-    `Nodes: ${nodesUsed}/${puzzle.parNodes} par • ${formatDuration(elapsedSec)}${hintTag}`,
-    '',
-    ...rows,
+    `${title} ${boltEmoji}`,
+    `Score: ${score}/100 • Time: ${formatDuration(elapsedSec)}`,
+    `Pieces: ${nodesUsed}/${puzzle.parNodes} (${parTag})${bonusTag}${hintTag}`,
   ].join('\n');
 }

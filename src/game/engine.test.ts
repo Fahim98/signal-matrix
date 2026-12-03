@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { looksLikeSharedPuzzleUrl, resolveSharedPuzzleInput } from './api';
 import {
+  buildShareText,
   calculatePuzzleScore,
   computeLiveDailyElapsedSec,
   computeLiveHintCooldownSec,
@@ -473,5 +475,63 @@ describe('canonical UTC daily dates and placement validation', () => {
     expect(intervals.size).toBe(0);
     expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
     expect(winListeners.get('focus')?.size ?? 0).toBe(0);
+  });
+});
+
+describe('varied daily difficulty, score sharing, and friend link parsing', () => {
+  it('generates both easier and tougher solvable Daily boards across 90 days starting 2026-12-04', () => {
+    const parCounts = new Set<number>();
+    const targetCounts = new Set<number>();
+
+    for (let i = 0; i < 90; i++) {
+      const d = new Date(Date.UTC(2026, 11, 4 + i));
+      const puzzle = getDailyPuzzle(d);
+      expect(puzzle.id.endsWith('-fallback')).toBe(false);
+
+      const sol = simulateCircuit(puzzle, puzzle.solutionNodes);
+      expect(sol.solved).toBe(true);
+      expect(sol.bonusComplete).toBe(true);
+      expect(sol.shortCircuit).toBe(false);
+
+      parCounts.add(puzzle.parNodes);
+      targetCounts.add(puzzle.targets.length);
+    }
+
+    // Easier days (par <= 3) and tougher days (par >= 5) plus distinct target counts both appear
+    expect(Math.min(...parCounts)).toBeLessThanOrEqual(3);
+    expect(Math.max(...parCounts)).toBeGreaterThanOrEqual(6);
+    expect(targetCounts.size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('formats spoiler-free score & time share text without emoji grid lines', () => {
+    const puzzle = getDailyPuzzleForDateKey('2026-12-04');
+    const sim = simulateCircuit(puzzle, puzzle.solutionNodes);
+    const text = buildShareText(puzzle, puzzle.solutionNodes, sim, 42, 0);
+
+    expect(text).toContain(`SIGNAL MATRIX #${puzzle.puzzleNumber}`);
+    expect(text).toContain('Score: 100/100');
+    expect(text).toContain('Time: 00:42');
+    expect(text).toContain('On Par');
+    expect(text).not.toMatch(/[🟦🟩⬛🔹▫️]/);
+
+    const hintText = buildShareText(puzzle, puzzle.solutionNodes, sim, 75, 1);
+    expect(hintText).toContain('Score: 85/100');
+    expect(hintText).toContain('Time: 01:15');
+    expect(hintText).toContain('1 hint');
+  });
+
+  it('detects and decodes pasted friend circuit links cleanly', async () => {
+    const sample = getPracticePuzzle('warmup', 2);
+    const token = encodeCustomLevel({ ...sample, label: 'Friend Spiral' });
+    const fullUrl = `https://signalmatrix.vercel.app/?level=${token}`;
+
+    expect(looksLikeSharedPuzzleUrl(fullUrl)).toBe(true);
+    expect(looksLikeSharedPuzzleUrl('https://signalmatrix.vercel.app/?c=AbC123')).toBe(true);
+    expect(looksLikeSharedPuzzleUrl('just normal clipboard text')).toBe(false);
+
+    const resolved = await resolveSharedPuzzleInput(fullUrl);
+    expect(resolved).not.toBeNull();
+    expect(resolved!.label).toBe('Friend Spiral');
+    expect(resolved!.grid).toEqual(sample.grid);
   });
 });

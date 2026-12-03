@@ -1,4 +1,5 @@
 import type { HintSelection } from './hints';
+import { decodeCustomLevel } from './shareCode';
 import type {
   CommunityComparison,
   DailySessionState,
@@ -194,4 +195,32 @@ export async function apiRecordCustomSolve(shortId: string): Promise<void> {
   await requestJson(`/api/levels/${encodeURIComponent(shortId)}/solve`, {
     method: 'POST',
   });
+}
+
+/** Returns true if a pasted string looks like a shared Signal Matrix level URL (`?c=` or `?level=`). */
+export function looksLikeSharedPuzzleUrl(raw: string): boolean {
+  return /[?&](?:c|level)=/.test(raw.trim());
+}
+
+/**
+ * Resolves a pasted shared link or 6-char short ID from either the SQLite/Turso short-link
+ * endpoint (`?c=<id>`) or an inline URL token (`?level=<token>`).
+ */
+export async function resolveSharedPuzzleInput(raw: string): Promise<Puzzle | null> {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const shortMatch = trimmed.match(/[?&]c=([A-Za-z0-9_-]{4,16})/);
+  const candidateShortId = shortMatch
+    ? shortMatch[1]
+    : /^[A-Za-z0-9_-]{6}$/.test(trimmed)
+      ? trimmed
+      : null;
+
+  if (candidateShortId) {
+    const remotePuzzle = await apiLoadCustomLevel(candidateShortId);
+    if (remotePuzzle) return remotePuzzle;
+  }
+
+  return decodeCustomLevel(trimmed);
 }

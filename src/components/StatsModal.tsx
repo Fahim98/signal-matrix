@@ -83,7 +83,7 @@ export const StatsModal: React.FC<StatsModalProps> = ({
         {canShare && (
           <button type="button" className="primary-btn full-width share-btn" onClick={onShare}>
             {copied ? <Check size={16} /> : <Copy size={16} />}
-            {copied ? 'Copied Grid to Clipboard!' : 'Share Today’s Result'}
+            {copied ? 'Copied Score to Clipboard!' : 'Share Today’s Result'}
           </button>
         )}
 
